@@ -1,10 +1,9 @@
 /**
- * MyDiarySync ver05 - app.js (完全版)
- * - ローカル写真フォルダ連携 ＆ 「その日に撮影した写真・動画候補」自動表示ピッカー
+ * MyDiarySync ver08 - app.js (完全版)
+ * - スマホ最適化エディタ（日時・気分天気オプション・タイトル・大型本文・コンパクト写真候補・複数選択タグピッカー）
  * - 本文中の ![media](ID) によるブログ風「文章・画像・文章・画像」交互レイアウト
  * - 永続ログイン状態復元 ＆ 明示的ログアウトボタン
  * - 写真データ埋め込み「ブログ形式HTMLエクスポート」
- * - JSTローカル時間固定（1日ズレ防止）＆ Diarium HTMLクリーンインポート
  */
 
 import { StorageDriveManager } from './storage-drive.js';
@@ -23,11 +22,12 @@ const state = {
   selectedTagFilter: null,
   galleryMode: false,
   editingEntryId: null,
-  editorMedia: [], // { mediaId, fileName, type, mimeType, driveFileId, driveThumbId, gps, capturedAt, previewUrl, isNew }
-  pendingUploadFiles: [], // { mediaId, fileName, originalBlob, thumbBlob }
+  editorSelectedTags: new Set(), // エディタで選択中のタグ集合
+  editorMedia: [],
+  pendingUploadFiles: [],
   editorSpots: [],
-  photoDirHandle: null, // FileSystemDirectoryHandle（ローカル写真フォルダ連携用）
-  dayCandidateFiles: [], // その日の撮影候補ファイル一覧
+  photoDirHandle: null,
+  dayCandidateFiles: [],
   miniMap: null,
   fullMap: null,
   editorMap: null,
@@ -47,23 +47,18 @@ document.addEventListener('DOMContentLoaded', async () => {
   bindAllEvents();
   initMaps();
 
-  // 保存済み写真フォルダハンドルをIndexedDBから復元
   await restorePhotoFolderHandle();
 
-  // ロック画面チェック
   if (state.config.appPin || state.config.webAuthnCredId) {
     document.getElementById('lockScreen').classList.remove('hidden');
   }
 
-  // ローカルキャッシュから即座に初期描画
   state.entries = await storage.getAllLocalEntries(state.config);
   refreshAllViews();
   updateSyncBadge();
 
-  // Android Share Target（他アプリからの共有）経由で開かれたか確認
   await checkIncomingShareTarget();
 
-  // クライアントID設定済みなら保存済みログイン状態の復元・自動サイレント更新
   if (state.config.googleClientId) {
     storage.clientId = state.config.googleClientId;
     if (storage.isLoggedIn()) {
@@ -217,6 +212,27 @@ function bindAllEvents() {
     scanDayCandidatesForCurrentDate();
   });
 
+  // 気分・天気オプションドロワー開閉
+  document.getElementById('btnToggleMoodWeather').addEventListener('click', () => {
+    document.getElementById('moodWeatherDrawer').classList.toggle('hidden');
+  });
+
+  // タグピッカードロワー開閉 ＆ 新規タグ追加
+  document.getElementById('btnToggleTagDrawer').addEventListener('click', () => {
+    const drawer = document.getElementById('tagPickerDrawer');
+    drawer.classList.toggle('hidden');
+    if (!drawer.classList.contains('hidden')) {
+      renderEditorTagMultiSelect();
+    }
+  });
+  document.getElementById('btnAddNewTagInline').addEventListener('click', addNewInlineTag);
+  document.getElementById('inputNewTagInline').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addNewInlineTag();
+    }
+  });
+
   // 写真フォルダ連携ボタン（設定画面 & エディタ内）
   document.getElementById('btnSelectPhotoFolder').addEventListener('click', selectPhotoFolderWithPicker);
   document.getElementById('btnConnectPhotoFolderQuick').addEventListener('click', async () => {
@@ -229,12 +245,14 @@ function bindAllEvents() {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#moodPicker button').forEach((b) => b.classList.remove('selected'));
       btn.classList.add('selected');
+      updateMoodWeatherToggleBadge();
     });
   });
   document.querySelectorAll('#weatherPicker button').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#weatherPicker button').forEach((b) => b.classList.remove('selected'));
       btn.classList.add('selected');
+      updateMoodWeatherToggleBadge();
     });
   });
 
@@ -287,7 +305,7 @@ function bindAllEvents() {
 }
 
 // ==========================================================================
-// 3. Google Drive 認証＆同期ハンドラ（永続UI表示対応）
+// 3. Google Drive 認証＆同期ハンドラ
 // ==========================================================================
 function updateAuthUiLoggedIn() {
   const authBtn = document.getElementById('btnGoogleAuth');
@@ -334,7 +352,7 @@ async function updateSyncBadge() {
 }
 
 // ==========================================================================
-// 4. ローカル写真フォルダ連携 ＆ 「その日の撮影写真候補」スキャン（Diarium風）
+// 4. ローカル写真フォルダ連携 ＆ 「その日の撮影写真候補」コンパクト表示
 // ==========================================================================
 async function openHandleDb() {
   return new Promise((resolve, reject) => {
@@ -368,13 +386,15 @@ async function restorePhotoFolderHandle() {
       state.photoDirHandle = handle;
       const statusEl = document.getElementById('photoFolderStatus');
       if (statusEl) statusEl.textContent = `連携済み: 📂 ${handle.name}`;
+      const quickBtn = document.getElementById('btnConnectPhotoFolderQuick');
+      if (quickBtn) quickBtn.textContent = `📂 ${handle.name}`;
     }
   } catch {/* ignore */}
 }
 
 async function selectPhotoFolderWithPicker() {
   if (!window.showDirectoryPicker) {
-    showToast('このブラウザはフォルダ連携に未対応です。「📎 ファイル選択」をご利用ください。', 'danger');
+    showToast('このブラウザはフォルダ連携に未対応です。「📎 写真」から選択してください。', 'danger');
     return;
   }
   try {
@@ -383,6 +403,8 @@ async function selectPhotoFolderWithPicker() {
     await savePhotoFolderHandle(dirHandle);
     const statusEl = document.getElementById('photoFolderStatus');
     if (statusEl) statusEl.textContent = `連携済み: 📂 ${dirHandle.name}`;
+    const quickBtn = document.getElementById('btnConnectPhotoFolderQuick');
+    if (quickBtn) quickBtn.textContent = `📂 ${dirHandle.name}`;
     showToast(`写真フォルダ「${dirHandle.name}」を連携しました！`);
   } catch (err) {
     if (err.name !== 'AbortError') {
@@ -393,15 +415,13 @@ async function selectPhotoFolderWithPicker() {
 
 async function scanDayCandidatesForCurrentDate() {
   const grid = document.getElementById('dayCandidatesGrid');
-  const titleEl = document.getElementById('dayCandidatesTitle');
   const dtVal = document.getElementById('entryDateTime').value;
   if (!dtVal) return;
 
-  const targetDay = dtVal.slice(0, 10); // 'YYYY-MM-DD'
-  titleEl.textContent = `📷 ${targetDay} に撮影した写真・動画候補`;
+  const targetDay = dtVal.slice(0, 10);
 
   if (!state.photoDirHandle) {
-    grid.innerHTML = `<span class="muted-text">「📂 フォルダ連携」から写真フォルダを選択すると、${targetDay} の撮影候補が自動表示されます。</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 写真フォルダ未連携</span>`;
     return;
   }
 
@@ -411,17 +431,17 @@ async function scanDayCandidatesForCurrentDate() {
       perm = await state.photoDirHandle.requestPermission({ mode: 'read' });
     }
     if (perm !== 'granted') {
-      grid.innerHTML = `<span class="muted-text">フォルダの読み取り許可が必要です。「🔄 再スキャン」を押して許可してください。</span>`;
+      grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 読み取り許可が必要（「🔄」をタップ）</span>`;
       return;
     }
   } catch {
-    grid.innerHTML = `<span class="muted-text">フォルダへアクセスできませんでした。再度「📂 フォルダ連携」をお試しください。</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 フォルダ再連携が必要</span>`;
     return;
   }
 
-  grid.innerHTML = `<span class="muted-text">🔍 ${targetDay} の写真・動画を検索中...</span>`;
+  grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">🔍 ${targetDay} の写真を検索中...</span>`;
   const matchedFiles = [];
-  const compactDay = targetDay.replace(/-/g, ''); // 'YYYYMMDD'
+  const compactDay = targetDay.replace(/-/g, '');
 
   async function walkDir(dirHandle, depth = 0) {
     if (depth > 3 || matchedFiles.length >= 40) return;
@@ -445,7 +465,7 @@ async function scanDayCandidatesForCurrentDate() {
   state.dayCandidateFiles = matchedFiles;
 
   if (!matchedFiles.length) {
-    grid.innerHTML = `<span class="muted-text">${targetDay} の撮影ファイルは見つかりませんでした（別フォルダにある場合は「📎 ファイル選択」から追加できます）。</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 ${targetDay} の撮影候補なし</span>`;
     return;
   }
 
@@ -453,20 +473,20 @@ async function scanDayCandidatesForCurrentDate() {
   for (const file of matchedFiles) {
     const thumbBlob = file.type.startsWith('video/')
       ? await generateVideoThumbnailBlob(file).catch(() => null)
-      : await generateImageThumbnailBlob(file, 200, 0.7).catch(() => null);
+      : await generateImageThumbnailBlob(file, 160, 0.7).catch(() => null);
     const thumbUrl = URL.createObjectURL(thumbBlob || file);
 
     const item = document.createElement('div');
     item.className = 'candidate-item';
-    item.title = `${file.name}（タップで日記に追加＆本文へ挿入）`;
+    item.title = file.name;
     item.innerHTML = `
       <img src="${thumbUrl}" alt="" />
-      <span class="candidate-add-badge">＋追加</span>
+      <span class="candidate-add-badge">＋</span>
     `;
     item.addEventListener('click', async () => {
       await addFileToEditorAndInsertAtCursor(file);
       item.style.opacity = '0.45';
-      item.querySelector('.candidate-add-badge').textContent = '✓済';
+      item.querySelector('.candidate-add-badge').textContent = '✓';
     });
     grid.appendChild(item);
   }
@@ -490,7 +510,7 @@ async function addFileToEditorAndInsertAtCursor(file) {
   insertMediaPlaceholderIntoTextarea(meta.mediaId);
   renderEditorMediaPreview();
   renderEditorSpots();
-  showToast('写真を日記のカーソル位置に挿入しました');
+  showToast('写真を本文のカーソル位置に挿入しました');
 }
 
 function insertMediaPlaceholderIntoTextarea(mediaId) {
@@ -623,25 +643,94 @@ function generateVideoThumbnailBlob(file) {
 }
 
 // ==========================================================================
-// 6. エディタ操作（新規・編集・ブログ風インライン挿入・保存・削除）
+// 6. エディタ操作（複数選択タグピッカー・気分天気オプション・保存・削除）
 // ==========================================================================
+function updateMoodWeatherToggleBadge() {
+  const mood = document.querySelector('#moodPicker button.selected')?.dataset.mood || '🙂';
+  const weather = document.querySelector('#weatherPicker button.selected')?.dataset.weather || '☀️';
+  document.getElementById('btnToggleMoodWeather').textContent = `${mood}${weather}`;
+}
+
+function syncEditorSelectedTagsUi() {
+  const preview = document.getElementById('selectedTagsPreview');
+  const hiddenInput = document.getElementById('entryTagsInput');
+  const tagsArr = Array.from(state.editorSelectedTags);
+  hiddenInput.value = tagsArr.join(' ');
+
+  preview.innerHTML = '';
+  tagsArr.forEach((tag) => {
+    const chip = document.createElement('span');
+    chip.className = 'selected-tag-chip';
+    chip.innerHTML = `#${escapeHtml(tag)} <span>✕</span>`;
+    chip.addEventListener('click', () => {
+      state.editorSelectedTags.delete(tag);
+      syncEditorSelectedTagsUi();
+      renderEditorTagMultiSelect();
+    });
+    preview.appendChild(chip);
+  });
+}
+
+function renderEditorTagMultiSelect() {
+  const grid = document.getElementById('existingTagsMultiSelect');
+  grid.innerHTML = '';
+  const allTags = Array.from(new Set([...getAllUniqueTags(), ...state.editorSelectedTags]));
+
+  if (!allTags.length) {
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">下の入力欄から新しいタグを追加できます</span>`;
+    return;
+  }
+
+  allTags.forEach((tag) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'tag-option-btn';
+    if (state.editorSelectedTags.has(tag)) btn.classList.add('selected');
+    btn.textContent = `#${tag}`;
+    btn.addEventListener('click', () => {
+      if (state.editorSelectedTags.has(tag)) {
+        state.editorSelectedTags.delete(tag);
+      } else {
+        state.editorSelectedTags.add(tag);
+      }
+      syncEditorSelectedTagsUi();
+      renderEditorTagMultiSelect();
+    });
+    grid.appendChild(btn);
+  });
+}
+
+function addNewInlineTag() {
+  const input = document.getElementById('inputNewTagInline');
+  const parsed = parseTagsInput(input.value);
+  if (!parsed.length) return;
+  parsed.forEach((t) => state.editorSelectedTags.add(t));
+  input.value = '';
+  syncEditorSelectedTagsUi();
+  renderEditorTagMultiSelect();
+}
+
 function openEditorForNew(prefill = {}) {
   state.editingEntryId = null;
   state.editorMedia = [];
   state.pendingUploadFiles = [];
   state.editorSpots = [];
+  state.editorSelectedTags = new Set(prefill.tags || []);
 
-  document.getElementById('editorModalTitle').textContent = '新しい日記';
   document.getElementById('btnDeleteEntry').classList.add('hidden');
+  document.getElementById('moodWeatherDrawer').classList.add('hidden');
+  document.getElementById('tagPickerDrawer').classList.add('hidden');
+  document.getElementById('editorMapWrapper').classList.add('hidden');
 
   const nowLocal = toLocalIsoString(new Date()).slice(0, 16);
   document.getElementById('entryDateTime').value = prefill.dateTime || nowLocal;
   document.getElementById('entryTitle').value = prefill.title || '';
   document.getElementById('entryBody').value = prefill.body || '';
-  document.getElementById('entryTagsInput').value = (prefill.tags || []).join(' ');
 
   selectPickerValue('moodPicker', 'mood', prefill.mood || '🙂');
   selectPickerValue('weatherPicker', 'weather', prefill.weather || '☀️');
+  updateMoodWeatherToggleBadge();
+  syncEditorSelectedTagsUi();
 
   renderEditorMediaPreview();
   renderEditorSpots();
@@ -653,16 +742,21 @@ async function openEditorForEdit(entry) {
   state.editingEntryId = entry.id;
   state.pendingUploadFiles = [];
   state.editorSpots = JSON.parse(JSON.stringify(entry.spots || []));
+  state.editorSelectedTags = new Set(entry.tags || []);
 
-  document.getElementById('editorModalTitle').textContent = '日記を編集';
   document.getElementById('btnDeleteEntry').classList.remove('hidden');
+  document.getElementById('moodWeatherDrawer').classList.add('hidden');
+  document.getElementById('tagPickerDrawer').classList.add('hidden');
+  document.getElementById('editorMapWrapper').classList.add('hidden');
+
   document.getElementById('entryDateTime').value = entry.dateTime.slice(0, 16);
   document.getElementById('entryTitle').value = entry.title || '';
   document.getElementById('entryBody').value = entry.body || '';
-  document.getElementById('entryTagsInput').value = (entry.tags || []).join(' ');
 
   selectPickerValue('moodPicker', 'mood', entry.mood || '🙂');
   selectPickerValue('weatherPicker', 'weather', entry.weather || '☀️');
+  updateMoodWeatherToggleBadge();
+  syncEditorSelectedTagsUi();
 
   state.editorMedia = [];
   for (const m of entry.media || []) {
@@ -704,7 +798,7 @@ function renderEditorMediaPreview() {
       ${m.type === 'video'
         ? `<video src="${m.previewUrl || ''}" muted></video>`
         : `<img src="${m.previewUrl || ''}" alt="" />`}
-      <button type="button" class="preview-insert-btn">＋本文に挿入</button>
+      <button type="button" class="preview-insert-btn">＋本文挿入</button>
       <button type="button" class="preview-remove-btn" data-idx="${idx}">✕</button>
     `;
     div.querySelector('.preview-insert-btn').addEventListener('click', () => {
@@ -727,14 +821,14 @@ function renderEditorMediaPreview() {
 function renderEditorSpots() {
   const list = document.getElementById('extractedSpotsList');
   if (!state.editorSpots.length) {
-    list.innerHTML = `<span class="muted-text">位置情報なし（GPS付き写真を添付するか、地図クリックで追加できます）</span>`;
+    list.innerHTML = '';
     return;
   }
   list.innerHTML = '';
   state.editorSpots.forEach((spot, idx) => {
     const chip = document.createElement('span');
     chip.className = 'spot-chip';
-    chip.innerHTML = `📍 ${escapeHtml(spot.label)} (${spot.lat.toFixed(4)}, ${spot.lng.toFixed(4)}) <button type="button" class="btn-text">✕</button>`;
+    chip.innerHTML = `📍 ${escapeHtml(spot.label)} <button type="button" class="btn-text">✕</button>`;
     chip.querySelector('button').addEventListener('click', () => {
       state.editorSpots.splice(idx, 1);
       renderEditorSpots();
@@ -750,7 +844,7 @@ async function handleAiFormatInEditor() {
   const btn = document.getElementById('btnAiFormatDiary');
   const origLabel = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '✨ Geminiで整形中...';
+  btn.textContent = '✨ 整形中';
 
   try {
     const existingTags = getAllUniqueTags();
@@ -760,12 +854,13 @@ async function handleAiFormatInEditor() {
     }
     document.getElementById('entryBody').value = result.formattedBody;
     if (result.tags.length > 0) {
-      const currentTags = parseTagsInput(document.getElementById('entryTagsInput').value);
-      const mergedTags = Array.from(new Set([...currentTags, ...result.tags]));
-      document.getElementById('entryTagsInput').value = mergedTags.join(' ');
+      result.tags.forEach((t) => state.editorSelectedTags.add(t));
+      syncEditorSelectedTagsUi();
+      renderEditorTagMultiSelect();
     }
     if (result.mood) {
       selectPickerValue('moodPicker', 'mood', result.mood);
+      updateMoodWeatherToggleBadge();
     }
     showToast('AIによる日記整形とタグ提案を反映しました');
   } catch (err) {
@@ -784,7 +879,7 @@ async function handleSaveEntry() {
   }
   const title = document.getElementById('entryTitle').value.trim();
   const body = document.getElementById('entryBody').value;
-  const tags = parseTagsInput(document.getElementById('entryTagsInput').value);
+  const tags = Array.from(state.editorSelectedTags);
   const mood = document.querySelector('#moodPicker button.selected')?.dataset.mood || '🙂';
   const weather = document.querySelector('#weatherPicker button.selected')?.dataset.weather || '☀️';
 
@@ -1027,9 +1122,6 @@ function refreshTimeline() {
   });
 }
 
-/**
- * 日記詳細画面：本文中の ![media](ID) を解析し「文章 → 写真 → 文章 → 写真」とブログのように交互描画
- */
 async function openEntryDetail(entry) {
   state.activeDetailEntry = entry;
   document.getElementById('detailDateBadge').textContent = `${entry.dateTime.replace('T', ' ')}  ${entry.weather || ''} ${entry.mood || ''}`;
@@ -1204,7 +1296,7 @@ function renderTagCloud() {
 }
 
 // ==========================================================================
-// 8. Leaflet 地図（マルチスポットピン ＆ 日別移動ルート描画）
+// 8. Leaflet 地図
 // ==========================================================================
 function initMaps() {
   if (!window.L) return;
@@ -1336,7 +1428,7 @@ async function runOnThisDayLetter() {
 }
 
 // ==========================================================================
-// 10. ブログ形式HTMLエクスポート（文章＋写真埋め込み） ＆ Diariumインポート
+// 10. ブログ形式HTMLエクスポート ＆ Diariumインポート
 // ==========================================================================
 function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
@@ -1507,7 +1599,7 @@ async function handleDiariumImport(e) {
         const lng = item.longitude ?? item.location?.longitude ?? item.location?.lng;
         if (typeof lat === 'number' && typeof lng === 'number' && !Number.isNaN(lat) && !Number.isNaN(lng)) {
           spots.push({
-            id: `sp_${now}_${importedCount}`,
+            id: `sp_${rawDate.slice(0, 10)}_${importedCount}`,
             lat,
             lng,
             label: item.location?.name || 'Diarium記録地点'
@@ -1523,8 +1615,10 @@ async function handleDiariumImport(e) {
           else if (item.rating === 1) mood = '😫';
         }
 
+        const fixedId = `diarium_${rawDate.slice(0, 10)}_${importedCount}`;
+
         const entry = {
-          id: `diarium_${rawDate.slice(0, 10)}_${importedCount}_${now}`,
+          id: fixedId,
           dateTime,
           title: cleanTitle,
           body: plainBody,
@@ -1551,14 +1645,7 @@ async function handleDiariumImport(e) {
     showToast(`Diariumデータ ${importedCount}件を取り込みました！Driveへ同期します...`);
 
     if (storage.isLoggedIn() && navigator.onLine) {
-      const rootName = state.config.driveFolderName || 'MyDiarySync_Data';
-      await storage.uploadTextFile(
-        rootName,
-        'diary_entries.json',
-        JSON.stringify({ version: '05', updatedAt: Date.now(), entries: state.entries }, null, 2),
-        'application/json'
-      );
-      updateSyncBadge();
+      await handleManualSync();
     }
   } catch (err) {
     console.error(err);
@@ -1654,7 +1741,7 @@ async function registerWebAuthnCredential() {
     const cred = await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'MyDiarySync ver05' },
+        rp: { name: 'MyDiarySync ver08' },
         user: {
           id: new TextEncoder().encode(storage.getCurrentUserId()),
           name: storage.userProfile?.email || 'user@mydiarysync',
