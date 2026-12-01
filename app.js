@@ -1,8 +1,8 @@
 /**
- * MyDiarySync ver01 - app.js
+ * MyDiarySync ver02 - app.js (完全版)
  * メインUIコントローラ / 写真EXIF限定マルチスポットGPS抽出 / サムネイル生成 /
  * Leaflet足跡ルート地図 / 写真サムネイル付きカレンダー / ◯年前の今日(±3日) /
- * みてね一括メディア＆Diariumインポート / WebAuthn生体認証ロック / Share Target受信
+ * みてね一括メディア＆Diarium(html・people・rating対応)高速インポート / WebAuthn生体認証ロック
  */
 
 import { StorageDriveManager } from './storage-drive.js';
@@ -1096,7 +1096,7 @@ async function runOnThisDayLetter() {
 }
 
 // ==========================================================================
-// 9. みてね一括メディア取り込み / Diariumインポート / エクスポート
+// 9. みてね一括メディア取り込み / Diarium(ver02高速対応)インポート / エクスポート
 // ==========================================================================
 async function handleBulkMediaImport(e) {
   const files = Array.from(e.target.files || []);
@@ -1153,28 +1153,82 @@ async function handleDiariumImport(e) {
   const text = await file.text();
   let importedCount = 0;
 
+  showToast('Diariumデータを解析中...');
+
   try {
+    const userId = storage.getCurrentUserId();
+    const now = Date.now();
+
     if (file.name.endsWith('.json')) {
       const data = JSON.parse(text);
       const list = Array.isArray(data) ? data : (data.entries || []);
+
       for (const item of list) {
-        const dt = (item.date || item.dateTime || new Date().toISOString()).slice(0, 16);
+        const rawDate = item.date || item.dateTime || new Date().toISOString();
+        const dt = rawDate.slice(0, 16);
+        const dateTime = dt.includes('T') ? dt : `${dt}T20:00`;
+
+        // Diarium特有の "html" フィールドを改行付きプレーンテキストへ変換
+        let plainBody = item.text || item.body || '';
+        if (!plainBody && item.html) {
+          plainBody = htmlToCleanText(item.html);
+        }
+
+        // 見出し・tags・people を統合してタグ配列を作成
+        const tagSet = new Set(['Diarium移行']);
+        if (Array.isArray(item.tags)) {
+          item.tags.forEach((t) => { if (t) tagSet.add(String(t).replace(/^#/, '').trim()); });
+        }
+        if (Array.isArray(item.people)) {
+          item.people.forEach((p) => { if (p) tagSet.add(String(p).trim()); });
+        }
+        if (item.heading && item.heading.startsWith('#')) {
+          tagSet.add(item.heading.replace(/^#/, '').trim());
+        }
+
+        // 位置情報（latitude/longitude または location オブジェクト対応）
+        const spots = [];
+        const lat = item.latitude ?? item.location?.latitude ?? item.location?.lat;
+        const lng = item.longitude ?? item.location?.longitude ?? item.location?.lng;
+        if (typeof lat === 'number' && typeof lng === 'number' && !Number.isNaN(lat) && !Number.isNaN(lng)) {
+          spots.push({
+            id: `sp_${now}_${importedCount}`,
+            lat,
+            lng,
+            label: item.location?.name || 'Diarium記録地点'
+          });
+        }
+
+        // 評価(rating)があれば気分アイコンへ変換
+        let mood = '🙂';
+        if (typeof item.rating === 'number') {
+          if (item.rating >= 5) mood = '😄';
+          else if (item.rating === 4) mood = '🙂';
+          else if (item.rating === 3) mood = '😐';
+          else if (item.rating === 2) mood = '😞';
+          else if (item.rating === 1) mood = '😫';
+        }
+
         const entry = {
-          id: `diarium_${Date.now()}_${importedCount}`,
-          dateTime: dt.includes('T') ? dt : `${dt}T20:00`,
+          id: `diarium_${rawDate.slice(0, 10)}_${importedCount}_${now}`,
+          dateTime,
           title: item.heading || item.title || '',
-          body: item.text || item.body || '',
-          tags: Array.isArray(item.tags) ? item.tags : ['Diarium移行'],
-          mood: '🙂',
+          body: plainBody,
+          tags: Array.from(tagSet),
+          mood,
           weather: '☀️',
           media: [],
-          spots: (item.latitude && item.longitude)
-            ? [{ id: `sp_${importedCount}`, lat: Number(item.latitude), lng: Number(item.longitude), label: '移行地点' }]
-            : [],
-          createdAt: Date.now(),
-          updatedAt: Date.now()
+          spots,
+          createdAt: now,
+          updatedAt: now
         };
-        await storage.saveEntry(entry, [], state.config);
+
+        // ローカルIndexedDBへ高速一括格納（Drive通信は最後に1回だけ行う）
+        await storage._idbPut('entries', {
+          ...entry,
+          userId,
+          storageKey: `${userId}::${entry.id}`
+        });
         importedCount++;
       }
     } else if (file.name.endsWith('.csv')) {
@@ -1186,7 +1240,7 @@ async function handleDiariumImport(e) {
         const heading = (cols[1] || '').replace(/"/g, '').trim();
         const body = (cols.slice(2).join(',') || '').replace(/^"|"$/g, '');
         const entry = {
-          id: `diarium_csv_${Date.now()}_${importedCount}`,
+          id: `diarium_csv_${now}_${importedCount}`,
           dateTime: datePart.includes('T') ? datePart.slice(0, 16) : `${datePart.slice(0, 10)}T20:00`,
           title: heading,
           body,
@@ -1195,20 +1249,41 @@ async function handleDiariumImport(e) {
           weather: '☀️',
           media: [],
           spots: [],
-          createdAt: Date.now(),
-          updatedAt: Date.now()
+          createdAt: now,
+          updatedAt: now
         };
-        await storage.saveEntry(entry, [], state.config);
+        await storage._idbPut('entries', {
+          ...entry,
+          userId,
+          storageKey: `${userId}::${entry.id}`
+        });
         importedCount++;
       }
     }
+
+    // ローカル画面を即座に更新し、最後にまとめてGoogle Driveへ1回同期
     state.entries = await storage.getAllLocalEntries(state.config);
     refreshAllViews();
-    showToast(`Diariumデータ ${importedCount}件をインポートしました`);
+    showToast(`Diariumデータ ${importedCount}件を取り込みました！Driveへ同期します...`);
+
+    if (storage.isLoggedIn() && navigator.onLine) {
+      await handleManualSync();
+    }
   } catch (err) {
+    console.error(err);
     showToast(`インポートエラー: ${err.message}`, 'danger');
   }
   e.target.value = '';
+}
+
+function htmlToCleanText(htmlStr) {
+  const temp = document.createElement('div');
+  const withLineBreaks = String(htmlStr)
+    .replace(/<\/p>\s*<p>/gi, '\n\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/div>/gi, '\n');
+  temp.innerHTML = withLineBreaks;
+  return (temp.textContent || temp.innerText || '').trim();
 }
 
 function exportAllAsJson() {
@@ -1301,7 +1376,7 @@ async function registerWebAuthnCredential() {
     const cred = await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'MyDiarySync ver01' },
+        rp: { name: 'MyDiarySync ver02' },
         user: {
           id: new TextEncoder().encode(storage.getCurrentUserId()),
           name: storage.userProfile?.email || 'user@mydiarysync',
