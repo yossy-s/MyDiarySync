@@ -1,109 +1,88 @@
 /**
- * MyDiarySync ver01 - Service Worker (sw.js)
- * オフラインキャッシュ / Android Web Share Target 受信 / バックグラウンド同期
+ * MyDiarySync ver05 - sw.js
+ * Service Worker（シェルキャッシュ更新 / Android Web Share Target 受信 / Background Sync）
  */
 
-const CACHE_NAME = 'mydiarysync-shell-v01';
-const APP_SHELL = [
+const CACHE_NAME = 'mydiarysync-shell-v05';
+const SHELL_ASSETS = [
   './',
   './index.html',
   './style.css',
+  './app.js',
   './storage-drive.js',
   './ai-service.js',
-  './app.js',
   './manifest.json'
 ];
 
-// インストール時にUIシェルをキャッシュ
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS))
   );
   self.skipWaiting();
 });
 
-// 古いキャッシュの削除
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(
-        keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))
-      )
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
 });
 
-// フェッチ制御：Androidからの共有POST受信 ＆ オフラインフォールバック
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // Android Web Share Target (POST) のハンドリング
-  if (event.request.method === 'POST' && url.searchParams.get('share-target') === '1') {
-    event.respondWith(handleIncomingShare(event.request));
+  // Android Web Share Target (POST /share-target) 受信処理
+  if (event.request.method === 'POST' && url.pathname.endsWith('share-target')) {
+    event.respondWith(handleShareTarget(event.request));
     return;
   }
 
-  // Google API / CDN 以外はキャッシュ優先・ネットワーク更新
-  if (event.request.method === 'GET' && url.origin === self.location.origin) {
-    event.respondWith(
-      caches.match(event.request).then((cached) => {
-        const fetchPromise = fetch(event.request)
-          .then((response) => {
-            if (response && response.status === 200) {
-              const clone = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-            }
-            return response;
-          })
-          .catch(() => cached);
-        return cached || fetchPromise;
-      })
-    );
+  // Google APIs / Gemini / OSMタイルはネットワーク直接
+  if (url.origin !== location.origin) {
+    return;
   }
+
+  event.respondWith(
+    caches.match(event.request).then((cached) => cached || fetch(event.request))
+  );
 });
 
-// 共有された写真・動画・テキストを一時DBへ保存して画面へリダイレクト
-async function handleIncomingShare(request) {
+async function handleShareTarget(request) {
   try {
     const formData = await request.formData();
     const title = formData.get('title') || '';
     const text = formData.get('text') || '';
     const sharedUrl = formData.get('url') || '';
-    const files = formData.getAll('media').filter((f) => f instanceof File && f.size > 0);
+    const files = formData.getAll('media').filter((f) => f && f.size > 0);
 
-    await saveSharedPayloadToIDB({
-      title,
-      text: [text, sharedUrl].filter(Boolean).join('\n'),
-      files,
-      receivedAt: Date.now()
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open('MyDiarySync_ShareInbox', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('inbox');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('inbox', 'readwrite');
+      tx.objectStore('inbox').put({
+        title,
+        text: [text, sharedUrl].filter(Boolean).join('\n'),
+        files,
+        receivedAt: Date.now()
+      }, 'latest');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
   } catch (err) {
-    console.error('[SW] Share target error:', err);
+    console.error('ShareTarget error:', err);
   }
   return Response.redirect('./index.html?shared=1', 303);
 }
 
-function saveSharedPayloadToIDB(payload) {
-  return new Promise((resolve, reject) => {
-    const req = indexedDB.open('MyDiarySync_ShareInbox', 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore('inbox');
-    };
-    req.onsuccess = () => {
-      const db = req.result;
-      const tx = db.transaction('inbox', 'readwrite');
-      tx.objectStore('inbox').put(payload, 'latest');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    };
-    req.onerror = () => reject(req.error);
-  });
-}
-
-// バックグラウンド同期イベント（オンライン復帰時にクライアントへ同期指示）
 self.addEventListener('sync', (event) => {
-  if (event.tag === 'mydiarysync-drive-sync') {
+  if (event.tag === 'sync-diary-entries') {
     event.waitUntil(
       self.clients.matchAll({ includeUncontrolled: true }).then((clients) => {
         clients.forEach((client) => client.postMessage({ type: 'TRIGGER_DRIVE_SYNC' }));
