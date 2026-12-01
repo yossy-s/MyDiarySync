@@ -6,7 +6,7 @@
 
 const DB_NAME = 'MyDiarySync_DB_v01';
 const DB_VERSION = 1;
-const DRIVE_SCOPE = '[https://www.googleapis.com/auth/drive.file](https://www.googleapis.com/auth/drive.file) openid profile email';
+const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file openid profile email';
 const AUTH_STORAGE_KEY = 'mydiarysync_auth_session_v05';
 
 export class StorageDriveManager {
@@ -111,7 +111,6 @@ export class StorageDriveManager {
     if (!clientId) throw new Error('設定画面で Google OAuth クライアントID を入力してください。');
     this.clientId = clientId;
 
-    // 有効期限内ならそのまま利用
     if (this.isTokenValid() && this.userProfile) {
       return this.userProfile;
     }
@@ -133,7 +132,7 @@ export class StorageDriveManager {
           const expiresInSec = Number(resp.expires_in) || 3500;
           this.tokenExpiresAt = Date.now() + expiresInSec * 1000;
           try {
-            const infoRes = await fetch('[https://www.googleapis.com/oauth2/v3/userinfo](https://www.googleapis.com/oauth2/v3/userinfo)', {
+            const infoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
               headers: { Authorization: `Bearer ${this.accessToken}` }
             });
             this.userProfile = await infoRes.json();
@@ -208,13 +207,13 @@ export class StorageDriveManager {
       const q = encodeURIComponent(
         `name='${part.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and '${parentId}' in parents and trashed=false`
       );
-      const listRes = await this._driveFetch(`[https://www.googleapis.com/drive/v3/files?q=$](https://www.googleapis.com/drive/v3/files?q=$){q}&fields=files(id,name)`);
+      const listRes = await this._driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)`);
       const listJson = await listRes.json();
 
       if (listJson.files && listJson.files.length > 0) {
         parentId = listJson.files[0].id;
       } else {
-        const createRes = await this._driveFetch('[https://www.googleapis.com/drive/v3/files](https://www.googleapis.com/drive/v3/files)', {
+        const createRes = await this._driveFetch('https://www.googleapis.com/drive/v3/files', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -236,7 +235,7 @@ export class StorageDriveManager {
     const q = encodeURIComponent(
       `name='${fileName.replace(/'/g, "\\'")}' and '${folderId}' in parents and trashed=false`
     );
-    const res = await this._driveFetch(`[https://www.googleapis.com/drive/v3/files?q=$](https://www.googleapis.com/drive/v3/files?q=$){q}&fields=files(id,name,modifiedTime)`);
+    const res = await this._driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)`);
     const data = await res.json();
     return data.files && data.files.length > 0 ? data.files[0] : null;
   }
@@ -262,8 +261,8 @@ export class StorageDriveManager {
       closeDelim;
 
     const url = existing
-      ? `[https://www.googleapis.com/upload/drive/v3/files/$](https://www.googleapis.com/upload/drive/v3/files/$){existing.id}?uploadType=multipart`
-      : '[https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart](https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart)';
+      ? `https://www.googleapis.com/upload/drive/v3/files/${existing.id}?uploadType=multipart`
+      : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
 
     const res = await this._driveFetch(url, {
       method: existing ? 'PATCH' : 'POST',
@@ -285,7 +284,7 @@ export class StorageDriveManager {
     form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
     form.append('file', blob);
 
-    const res = await this._driveFetch('[https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name](https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name)', {
+    const res = await this._driveFetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name', {
       method: 'POST',
       body: form
     });
@@ -293,12 +292,12 @@ export class StorageDriveManager {
   }
 
   async downloadFileText(fileId) {
-    const res = await this._driveFetch(`[https://www.googleapis.com/drive/v3/files/$](https://www.googleapis.com/drive/v3/files/$){fileId}?alt=media`);
+    const res = await this._driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`);
     return res.text();
   }
 
   async downloadFileBlob(fileId) {
-    const res = await this._driveFetch(`[https://www.googleapis.com/drive/v3/files/$](https://www.googleapis.com/drive/v3/files/$){fileId}?alt=media`);
+    const res = await this._driveFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`);
     return res.blob();
   }
 
