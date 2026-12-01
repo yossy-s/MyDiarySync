@@ -3,7 +3,7 @@
  * Service Worker（シェルキャッシュ更新 / Android Web Share Target 受信 / Background Sync）
  */
 
-const CACHE_NAME = 'mydiarysync-shell-v09';
+const CACHE_NAME = 'mydiarysync-shell-v11';
 const SHELL_ASSETS = [
   './',
   './index.html',
