@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>MyDiarySync ver08 - プライベート日記＆思い出マップ</title>
+  <title>MyDiarySync ver09 - プライベート日記＆思い出マップ</title>
   <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
@@ -30,7 +30,7 @@
   <!-- ヘッダー -->
   <header class="app-header">
     <div class="header-left">
-      <div class="app-logo">📔 <strong>MyDiarySync</strong> <small>ver08</small></div>
+      <div class="app-logo">📔 <strong>MyDiarySync</strong> <small>ver09</small></div>
       <span id="syncStatusBadge" class="sync-badge offline">● ローカル</span>
     </div>
     <div class="header-right">
@@ -152,30 +152,32 @@
     <button class="nav-item" data-target="search">🔍<span>検索・タグ</span></button>
   </nav>
 
-  <!-- 日記作成・編集モーダル（ver08: スマホ最適化・省スペース高機能レイアウト） -->
+  <!-- 日記作成・編集モーダル（ver09: 気分天気デフォルトなし・JST写真撮影日フィルタ対応） -->
   <div id="editorModal" class="modal hidden">
     <div class="modal-backdrop" data-close="editorModal"></div>
     <div class="modal-dialog modal-lg editor-dialog">
       <div class="modal-body editor-body-compact">
-        <!-- 1行目：日時・気分天気オプションボタン・削除・閉じる（タイトルバー廃止で1行集約） -->
+        <!-- 1行目：日時・気分天気オプションボタン・削除・閉じる -->
         <div class="editor-top-bar">
           <input type="datetime-local" id="entryDateTime" class="form-input editor-dt-input" />
-          <button type="button" id="btnToggleMoodWeather" class="btn btn-xs btn-secondary" title="気分・天気を選択">🙂☀️</button>
+          <button type="button" id="btnToggleMoodWeather" class="btn btn-xs btn-secondary" title="気分・天気を選択">気分/天気: なし</button>
           <button type="button" id="btnDeleteEntry" class="btn btn-xs btn-danger hidden">削除</button>
           <button type="button" class="btn btn-xs editor-close-btn" data-close="editorModal" aria-label="閉じる">✕</button>
         </div>
 
-        <!-- 気分・天気オプションドロワー（ボタンを押した時だけ表示） -->
+        <!-- 気分・天気オプションドロワー（デフォルトはどちらも「なし」） -->
         <div id="moodWeatherDrawer" class="mood-weather-drawer hidden">
-          <div id="moodPicker" class="picker-group">
+          <div id="moodPicker" class="picker-group" title="気分">
+            <button type="button" data-mood="" class="selected" style="font-size:0.76rem;">なし</button>
             <button type="button" data-mood="😄">😄</button>
-            <button type="button" data-mood="🙂" class="selected">🙂</button>
+            <button type="button" data-mood="🙂">🙂</button>
             <button type="button" data-mood="😐">😐</button>
             <button type="button" data-mood="😞">😞</button>
             <button type="button" data-mood="😫">😫</button>
           </div>
-          <div id="weatherPicker" class="picker-group">
-            <button type="button" data-weather="☀️" class="selected">☀️</button>
+          <div id="weatherPicker" class="picker-group" title="天気">
+            <button type="button" data-weather="" class="selected" style="font-size:0.76rem;">なし</button>
+            <button type="button" data-weather="☀️">☀️</button>
             <button type="button" data-weather="⛅">⛅</button>
             <button type="button" data-weather="☁️">☁️</button>
             <button type="button" data-weather="☔">☔</button>
@@ -189,7 +191,7 @@
         <!-- 3行目：大きく確保した本文エリア -->
         <textarea id="entryBody" class="form-textarea editor-main-textarea" placeholder="今日の出来事を自由に記録..."></textarea>
 
-        <!-- 4行目：コンパクトな写真候補サムネイル帯（または小さな連携ボタン） -->
+        <!-- 4行目：コンパクトな写真候補サムネイル帯（日本時間の撮影日一致のみ表示） -->
         <div id="dayCandidatesBar" class="day-candidates-compact">
           <div id="dayCandidatesGrid" class="day-candidates-grid"></div>
           <div class="day-candidates-mini-actions">
@@ -302,7 +304,7 @@
 
         <div class="setting-group">
           <h4>2. 写真・動画フォルダ連携（その日の撮影候補を自動表示）</h4>
-          <p class="muted-text">PCやスマホの写真フォルダ（Pictures 等）を1回連携すると、日記作成時にその日の撮影候補が自動で並びます。</p>
+          <p class="muted-text">PCやスマホの写真フォルダ（Pictures 等）を1回連携すると、日記作成時にその日の撮影候補（日本時間基準）が自動で並びます。</p>
           <div class="btn-row">
             <button type="button" id="btnSelectPhotoFolder" class="btn btn-primary btn-sm">📂 写真フォルダを選択して連携</button>
             <span id="photoFolderStatus" class="muted-text">未連携</span>
