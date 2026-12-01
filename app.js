@@ -405,7 +405,6 @@ async function scanDayCandidatesForCurrentDate() {
     return;
   }
 
-  // ブラウザの読み取り権限確認
   try {
     let perm = await state.photoDirHandle.queryPermission({ mode: 'read' });
     if (perm !== 'granted') {
@@ -716,7 +715,6 @@ function renderEditorMediaPreview() {
       const removed = state.editorMedia.splice(idx, 1)[0];
       state.pendingUploadFiles = state.pendingUploadFiles.filter((p) => p.mediaId !== removed.mediaId);
       state.editorSpots = state.editorSpots.filter((s) => s.mediaId !== removed.mediaId);
-      // 本文中のプレースホルダも削除
       const bodyEl = document.getElementById('entryBody');
       bodyEl.value = bodyEl.value.replace(new RegExp(`\\n?!\\[media\\]\\(${removed.mediaId}\\)\\n?`, 'g'), '\n');
       renderEditorMediaPreview();
@@ -1048,7 +1046,6 @@ async function openEntryDetail(entry) {
   const mediaMap = new Map((entry.media || []).map((m) => [m.mediaId, m]));
   const renderedMediaIds = new Set();
 
-  // 本文を ![media](mediaId) で分割して交互にレンダリング
   const parts = (entry.body || '').split(/(!\[media\]\([^)]+\))/g);
   for (const part of parts) {
     const match = part.match(/^!\[media\]\(([^)]+)\)$/);
@@ -1068,7 +1065,6 @@ async function openEntryDetail(entry) {
     }
   }
 
-  // 本文中にプレースホルダがなかったメディアがあれば末尾に続けて表示
   for (const m of entry.media || []) {
     if (!renderedMediaIds.has(m.mediaId)) {
       const fig = await createBlogMediaFigure(m);
@@ -1289,7 +1285,7 @@ function syncEditorMapMarkers() {
 async function searchPlaceAndPan(query, mapInstance, addPinToEditor = false) {
   if (!query || !query.trim() || !mapInstance) return;
   try {
-    const res = await fetch(`[https://nominatim.openstreetmap.org/search?format=json&q=$](https://nominatim.openstreetmap.org/search?format=json&q=$){encodeURIComponent(query.trim())}&limit=1`);
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query.trim())}&limit=1`);
     const results = await res.json();
     if (!results.length) {
       showToast('場所が見つかりませんでした', 'danger');
@@ -1352,11 +1348,11 @@ function blobToDataUrl(blob) {
 }
 
 async function exportAsBlogHtml() {
-  const monthFilter = document.getElementById('exportBlogMonth').value; // 'YYYY-MM' または ''
+  const monthFilter = document.getElementById('exportBlogMonth').value;
   const targetEntries = state.entries
     .filter((e) => !monthFilter || e.dateTime.startsWith(monthFilter))
     .slice()
-    .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime)); // 古い順（日記帳順）
+    .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime));
 
   if (!targetEntries.length) {
     showToast('指定された期間の日記が見つかりません', 'danger');
@@ -1378,7 +1374,10 @@ async function exportAsBlogHtml() {
         const m = mediaMap.get(match[1]);
         if (m && m.type === 'photo') {
           usedIds.add(m.mediaId);
-          const blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+          let blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+          if (!blob && m.driveFileId && storage.isLoggedIn() && navigator.onLine) {
+            blob = await storage.downloadFileBlob(m.driveFileId).catch(() => null);
+          }
           if (blob) {
             const dataUrl = await blobToDataUrl(blob);
             blocks.push(`<figure><img src="${dataUrl}" alt="" /></figure>`);
@@ -1391,7 +1390,10 @@ async function exportAsBlogHtml() {
 
     for (const m of entry.media || []) {
       if (!usedIds.has(m.mediaId) && m.type === 'photo') {
-        const blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+        let blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+        if (!blob && m.driveFileId && storage.isLoggedIn() && navigator.onLine) {
+          blob = await storage.downloadFileBlob(m.driveFileId).catch(() => null);
+        }
         if (blob) {
           const dataUrl = await blobToDataUrl(blob);
           blocks.push(`<figure><img src="${dataUrl}" alt="" /></figure>`);
