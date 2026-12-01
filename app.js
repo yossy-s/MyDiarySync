@@ -1,8 +1,10 @@
 /**
- * MyDiarySync ver03 - app.js (完全版)
- * メインUIコントローラ / 写真EXIF限定マルチスポットGPS抽出 / サムネイル生成 /
- * Leaflet足跡ルート地図 / 写真サムネイル付きカレンダー / ◯年前の今日(±3日) /
- * みてね一括メディア＆Diarium(html・#タグ自動抽出・重複見出し整理・既存データ置換対応) / WebAuthn生体認証ロック
+ * MyDiarySync ver05 - app.js (完全版)
+ * - ローカル写真フォルダ連携 ＆ 「その日に撮影した写真・動画候補」自動表示ピッカー
+ * - 本文中の ![media](ID) によるブログ風「文章・画像・文章・画像」交互レイアウト
+ * - 永続ログイン状態復元 ＆ 明示的ログアウトボタン
+ * - 写真データ埋め込み「ブログ形式HTMLエクスポート」
+ * - JSTローカル時間固定（1日ズレ防止）＆ Diarium HTMLクリーンインポート
  */
 
 import { StorageDriveManager } from './storage-drive.js';
@@ -11,20 +13,21 @@ import { AiJournalService } from './ai-service.js';
 const storage = new StorageDriveManager();
 const aiService = new AiJournalService();
 
-// アプリ全体状態
 const state = {
   entries: [],
   filteredEntries: [],
   config: loadConfig(),
   calYear: new Date().getFullYear(),
-  calMonth: new Date().getMonth(), // 0-11
-  selectedDateFilter: null, // 'YYYY-MM-DD'
+  calMonth: new Date().getMonth(),
+  selectedDateFilter: null,
   selectedTagFilter: null,
   galleryMode: false,
   editingEntryId: null,
   editorMedia: [], // { mediaId, fileName, type, mimeType, driveFileId, driveThumbId, gps, capturedAt, previewUrl, isNew }
   pendingUploadFiles: [], // { mediaId, fileName, originalBlob, thumbBlob }
-  editorSpots: [], // { id, lat, lng, label, mediaId }
+  editorSpots: [],
+  photoDirHandle: null, // FileSystemDirectoryHandle（ローカル写真フォルダ連携用）
+  dayCandidateFiles: [], // その日の撮影候補ファイル一覧
   miniMap: null,
   fullMap: null,
   editorMap: null,
@@ -35,7 +38,7 @@ const state = {
 };
 
 // ==========================================================================
-// 1. 初期化・Service Worker登録・ロック画面制御
+// 1. 初期化・Service Worker登録・ロック画面・永続ログイン復元
 // ==========================================================================
 document.addEventListener('DOMContentLoaded', async () => {
   registerServiceWorker();
@@ -43,6 +46,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   populateSettingsForm();
   bindAllEvents();
   initMaps();
+
+  // 保存済み写真フォルダハンドルをIndexedDBから復元
+  await restorePhotoFolderHandle();
 
   // ロック画面チェック
   if (state.config.appPin || state.config.webAuthnCredId) {
@@ -57,13 +63,23 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Android Share Target（他アプリからの共有）経由で開かれたか確認
   await checkIncomingShareTarget();
 
-  // クライアントID設定済みならサイレント認証試行
+  // クライアントID設定済みなら保存済みログイン状態の復元・自動サイレント更新
   if (state.config.googleClientId) {
-    setTimeout(() => {
-      storage.authenticate(state.config.googleClientId, false)
-        .then(() => onAuthSuccess())
-        .catch(() => {/* 未ログイン時は手動ログイン待ち */});
-    }, 800);
+    storage.clientId = state.config.googleClientId;
+    if (storage.isLoggedIn()) {
+      updateAuthUiLoggedIn();
+      setTimeout(() => {
+        storage.ensureValidToken()
+          .then((ok) => { if (ok) handleManualSync(); })
+          .catch(() => {});
+      }, 600);
+    } else {
+      setTimeout(() => {
+        storage.authenticate(state.config.googleClientId, false)
+          .then(() => onAuthSuccess())
+          .catch(() => {});
+      }, 800);
+    }
   }
 });
 
@@ -120,7 +136,7 @@ function bindAllEvents() {
   });
   document.getElementById('btnUnlockBio').addEventListener('click', unlockWithWebAuthn);
 
-  // ヘッダー操作
+  // ヘッダー認証・ログアウト・同期
   document.getElementById('btnGoogleAuth').addEventListener('click', async () => {
     try {
       await storage.authenticate(state.config.googleClientId, true);
@@ -129,6 +145,16 @@ function bindAllEvents() {
       showToast(err.message, 'danger');
       openModal('settingsModal');
     }
+  });
+  document.getElementById('btnGoogleLogout').addEventListener('click', () => {
+    if (!confirm('Googleアカウントからログアウトしますか？（ローカルにキャッシュされた日記は端末に残ります）')) return;
+    storage.logout();
+    const authBtn = document.getElementById('btnGoogleAuth');
+    authBtn.textContent = 'Googleログイン';
+    authBtn.classList.remove('logged-in');
+    document.getElementById('btnGoogleLogout').classList.add('hidden');
+    updateSyncBadge();
+    showToast('ログアウトしました');
   });
   document.getElementById('btnSyncNow').addEventListener('click', handleManualSync);
   document.getElementById('btnOpenSettings').addEventListener('click', () => openModal('settingsModal'));
@@ -187,6 +213,18 @@ function bindAllEvents() {
 
   // 新規作成・エディタ内操作
   document.getElementById('fabNewEntry').addEventListener('click', () => openEditorForNew());
+  document.getElementById('entryDateTime').addEventListener('change', () => {
+    scanDayCandidatesForCurrentDate();
+  });
+
+  // 写真フォルダ連携ボタン（設定画面 & エディタ内）
+  document.getElementById('btnSelectPhotoFolder').addEventListener('click', selectPhotoFolderWithPicker);
+  document.getElementById('btnConnectPhotoFolderQuick').addEventListener('click', async () => {
+    await selectPhotoFolderWithPicker();
+    await scanDayCandidatesForCurrentDate();
+  });
+  document.getElementById('btnRefreshDayCandidates').addEventListener('click', scanDayCandidatesForCurrentDate);
+
   document.querySelectorAll('#moodPicker button').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('#moodPicker button').forEach((b) => b.classList.remove('selected'));
@@ -239,22 +277,27 @@ function bindAllEvents() {
   document.getElementById('btnRunWeeklyAnalysis').addEventListener('click', runWeeklyTrendAnalysis);
   document.getElementById('btnRunOnThisDayLetter').addEventListener('click', runOnThisDayLetter);
 
-  // 設定保存・インポート・エクスポート
+  // 設定保存・インポート・ブログHTMLエクスポート
   document.getElementById('btnSaveSettings').addEventListener('click', handleSaveSettings);
   document.getElementById('btnRegisterWebAuthn').addEventListener('click', registerWebAuthnCredential);
-  document.getElementById('inputBulkMediaImport').addEventListener('change', handleBulkMediaImport);
   document.getElementById('inputDiariumImport').addEventListener('change', handleDiariumImport);
+  document.getElementById('btnExportBlogHtml').addEventListener('click', exportAsBlogHtml);
   document.getElementById('btnExportJson').addEventListener('click', exportAllAsJson);
   document.getElementById('btnExportMarkdown').addEventListener('click', exportAllAsMarkdown);
 }
 
 // ==========================================================================
-// 3. Google Drive 認証＆同期ハンドラ
+// 3. Google Drive 認証＆同期ハンドラ（永続UI表示対応）
 // ==========================================================================
-async function onAuthSuccess() {
+function updateAuthUiLoggedIn() {
   const authBtn = document.getElementById('btnGoogleAuth');
   authBtn.textContent = storage.userProfile?.name || 'ログイン済み';
   authBtn.classList.add('logged-in');
+  document.getElementById('btnGoogleLogout').classList.remove('hidden');
+}
+
+async function onAuthSuccess() {
+  updateAuthUiLoggedIn();
   showToast(`Google Driveに接続しました（${storage.userProfile?.email}）`);
   await handleManualSync();
 }
@@ -286,20 +329,201 @@ async function updateSyncBadge() {
     badge.textContent = '🟢 Drive同期済み';
   } else {
     badge.className = 'sync-badge offline';
-    badge.textContent = '● ローカル動作中';
+    badge.textContent = '● ローカル';
   }
 }
 
 // ==========================================================================
-// 4. 写真EXIF限定マルチスポットGPS抽出 ＆ 軽量サムネイル生成
+// 4. ローカル写真フォルダ連携 ＆ 「その日の撮影写真候補」スキャン（Diarium風）
 // ==========================================================================
+async function openHandleDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('MyDiarySync_Handles', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('handles');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function savePhotoFolderHandle(dirHandle) {
+  const db = await openHandleDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('handles', 'readwrite');
+    tx.objectStore('handles').put(dirHandle, 'photoRoot');
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function restorePhotoFolderHandle() {
+  try {
+    const db = await openHandleDb();
+    const handle = await new Promise((resolve) => {
+      const tx = db.transaction('handles', 'readonly');
+      const req = tx.objectStore('handles').get('photoRoot');
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+    if (handle) {
+      state.photoDirHandle = handle;
+      const statusEl = document.getElementById('photoFolderStatus');
+      if (statusEl) statusEl.textContent = `連携済み: 📂 ${handle.name}`;
+    }
+  } catch {/* ignore */}
+}
+
+async function selectPhotoFolderWithPicker() {
+  if (!window.showDirectoryPicker) {
+    showToast('このブラウザはフォルダ連携に未対応です。「📎 ファイル選択」をご利用ください。', 'danger');
+    return;
+  }
+  try {
+    const dirHandle = await window.showDirectoryPicker({ mode: 'read' });
+    state.photoDirHandle = dirHandle;
+    await savePhotoFolderHandle(dirHandle);
+    const statusEl = document.getElementById('photoFolderStatus');
+    if (statusEl) statusEl.textContent = `連携済み: 📂 ${dirHandle.name}`;
+    showToast(`写真フォルダ「${dirHandle.name}」を連携しました！`);
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      showToast(`フォルダ選択エラー: ${err.message}`, 'danger');
+    }
+  }
+}
+
+async function scanDayCandidatesForCurrentDate() {
+  const grid = document.getElementById('dayCandidatesGrid');
+  const titleEl = document.getElementById('dayCandidatesTitle');
+  const dtVal = document.getElementById('entryDateTime').value;
+  if (!dtVal) return;
+
+  const targetDay = dtVal.slice(0, 10); // 'YYYY-MM-DD'
+  titleEl.textContent = `📷 ${targetDay} に撮影した写真・動画候補`;
+
+  if (!state.photoDirHandle) {
+    grid.innerHTML = `<span class="muted-text">「📂 フォルダ連携」から写真フォルダを選択すると、${targetDay} の撮影候補が自動表示されます。</span>`;
+    return;
+  }
+
+  // ブラウザの読み取り権限確認
+  try {
+    let perm = await state.photoDirHandle.queryPermission({ mode: 'read' });
+    if (perm !== 'granted') {
+      perm = await state.photoDirHandle.requestPermission({ mode: 'read' });
+    }
+    if (perm !== 'granted') {
+      grid.innerHTML = `<span class="muted-text">フォルダの読み取り許可が必要です。「🔄 再スキャン」を押して許可してください。</span>`;
+      return;
+    }
+  } catch {
+    grid.innerHTML = `<span class="muted-text">フォルダへアクセスできませんでした。再度「📂 フォルダ連携」をお試しください。</span>`;
+    return;
+  }
+
+  grid.innerHTML = `<span class="muted-text">🔍 ${targetDay} の写真・動画を検索中...</span>`;
+  const matchedFiles = [];
+  const compactDay = targetDay.replace(/-/g, ''); // 'YYYYMMDD'
+
+  async function walkDir(dirHandle, depth = 0) {
+    if (depth > 3 || matchedFiles.length >= 40) return;
+    for await (const entry of dirHandle.values()) {
+      if (entry.kind === 'directory') {
+        if (!entry.name.startsWith('.')) {
+          await walkDir(entry, depth + 1);
+        }
+      } else if (entry.kind === 'file') {
+        if (!/\.(jpe?g|png|webp|heic|mp4|mov|webm)$/i.test(entry.name)) continue;
+        const file = await entry.getFile();
+        const modDay = toLocalIsoString(new Date(file.lastModified)).slice(0, 10);
+        if (entry.name.includes(compactDay) || entry.name.includes(targetDay) || modDay === targetDay) {
+          matchedFiles.push(file);
+        }
+      }
+    }
+  }
+
+  await walkDir(state.photoDirHandle, 0);
+  state.dayCandidateFiles = matchedFiles;
+
+  if (!matchedFiles.length) {
+    grid.innerHTML = `<span class="muted-text">${targetDay} の撮影ファイルは見つかりませんでした（別フォルダにある場合は「📎 ファイル選択」から追加できます）。</span>`;
+    return;
+  }
+
+  grid.innerHTML = '';
+  for (const file of matchedFiles) {
+    const thumbBlob = file.type.startsWith('video/')
+      ? await generateVideoThumbnailBlob(file).catch(() => null)
+      : await generateImageThumbnailBlob(file, 200, 0.7).catch(() => null);
+    const thumbUrl = URL.createObjectURL(thumbBlob || file);
+
+    const item = document.createElement('div');
+    item.className = 'candidate-item';
+    item.title = `${file.name}（タップで日記に追加＆本文へ挿入）`;
+    item.innerHTML = `
+      <img src="${thumbUrl}" alt="" />
+      <span class="candidate-add-badge">＋追加</span>
+    `;
+    item.addEventListener('click', async () => {
+      await addFileToEditorAndInsertAtCursor(file);
+      item.style.opacity = '0.45';
+      item.querySelector('.candidate-add-badge').textContent = '✓済';
+    });
+    grid.appendChild(item);
+  }
+}
+
+async function addFileToEditorAndInsertAtCursor(file) {
+  const { meta, uploadBundle } = await processSelectedMediaFile(file);
+  state.editorMedia.push(meta);
+  state.pendingUploadFiles.push(uploadBundle);
+
+  if (meta.gps) {
+    state.editorSpots.push({
+      id: `spot_${meta.mediaId}`,
+      lat: meta.gps.lat,
+      lng: meta.gps.lng,
+      label: `写真地点 (${meta.capturedAt.slice(11, 16)})`,
+      mediaId: meta.mediaId
+    });
+  }
+
+  insertMediaPlaceholderIntoTextarea(meta.mediaId);
+  renderEditorMediaPreview();
+  renderEditorSpots();
+  showToast('写真を日記のカーソル位置に挿入しました');
+}
+
+function insertMediaPlaceholderIntoTextarea(mediaId) {
+  const textarea = document.getElementById('entryBody');
+  const tag = `\n![media](${mediaId})\n`;
+  const start = textarea.selectionStart ?? textarea.value.length;
+  const end = textarea.selectionEnd ?? textarea.value.length;
+  textarea.value = textarea.value.slice(0, start) + tag + textarea.value.slice(end);
+  textarea.selectionStart = textarea.selectionEnd = start + tag.length;
+  textarea.focus();
+}
+
+// ==========================================================================
+// 5. 写真EXIF抽出（JSTローカル時間固定） ＆ サムネイル生成
+// ==========================================================================
+function toLocalIsoString(dateObj) {
+  const d = (dateObj instanceof Date && !Number.isNaN(dateObj.getTime())) ? dateObj : new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function inferDateFromFileName(fileName) {
+  const m = fileName.match(/(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}T12:00:00` : null;
+}
+
 async function processSelectedMediaFile(file) {
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const isVideo = file.type.startsWith('video/');
   let gps = null;
-  let capturedAt = file.lastModified ? new Date(file.lastModified).toISOString() : new Date().toISOString();
+  let capturedAt = null;
 
-  // 写真の場合のみEXIFからGPS座標・撮影日時を抽出（端末現在地は使用しない）
   if (!isVideo && window.exifr) {
     try {
       const exifData = await window.exifr.parse(file, { gps: true, tiff: true, exif: true });
@@ -310,7 +534,7 @@ async function processSelectedMediaFile(file) {
         }
         const dtRaw = exifData.DateTimeOriginal || exifData.CreateDate;
         if (dtRaw instanceof Date && !Number.isNaN(dtRaw.getTime())) {
-          capturedAt = dtRaw.toISOString();
+          capturedAt = toLocalIsoString(dtRaw);
         }
       }
     } catch (e) {
@@ -318,12 +542,15 @@ async function processSelectedMediaFile(file) {
     }
   }
 
-  // サムネイル生成（写真はCanvas縮小JPEG、動画は先頭フレーム抽出を試行）
+  if (!capturedAt) {
+    capturedAt = inferDateFromFileName(file.name)
+      || toLocalIsoString(file.lastModified ? new Date(file.lastModified) : new Date());
+  }
+
   const thumbBlob = isVideo
     ? await generateVideoThumbnailBlob(file).catch(() => null)
     : await generateImageThumbnailBlob(file, 480, 0.78).catch(() => null);
 
-  // ローカルIndexedDBへ即座にキャッシュ
   await storage.cacheMediaLocally(mediaId, file);
   if (thumbBlob) {
     await storage.cacheMediaLocally(`${mediaId}_thumb`, thumbBlob);
@@ -337,7 +564,7 @@ async function processSelectedMediaFile(file) {
       mediaId,
       fileName: safeName,
       type: isVideo ? 'video' : 'photo',
-      mimeType: file.type,
+      mimeType: file.type || 'image/jpeg',
       driveFileId: null,
       driveThumbId: null,
       gps,
@@ -397,7 +624,7 @@ function generateVideoThumbnailBlob(file) {
 }
 
 // ==========================================================================
-// 5. エディタ操作（新規・編集・マルチスポット管理・保存・削除）
+// 6. エディタ操作（新規・編集・ブログ風インライン挿入・保存・削除）
 // ==========================================================================
 function openEditorForNew(prefill = {}) {
   state.editingEntryId = null;
@@ -408,7 +635,7 @@ function openEditorForNew(prefill = {}) {
   document.getElementById('editorModalTitle').textContent = '新しい日記';
   document.getElementById('btnDeleteEntry').classList.add('hidden');
 
-  const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const nowLocal = toLocalIsoString(new Date()).slice(0, 16);
   document.getElementById('entryDateTime').value = prefill.dateTime || nowLocal;
   document.getElementById('entryTitle').value = prefill.title || '';
   document.getElementById('entryBody').value = prefill.body || '';
@@ -420,6 +647,7 @@ function openEditorForNew(prefill = {}) {
   renderEditorMediaPreview();
   renderEditorSpots();
   openModal('editorModal');
+  scanDayCandidatesForCurrentDate();
 }
 
 async function openEditorForEdit(entry) {
@@ -447,6 +675,7 @@ async function openEditorForEdit(entry) {
   renderEditorMediaPreview();
   renderEditorSpots();
   openModal('editorModal');
+  scanDayCandidatesForCurrentDate();
 }
 
 function selectPickerValue(containerId, attrName, val) {
@@ -458,28 +687,12 @@ function selectPickerValue(containerId, attrName, val) {
 async function handleEditorMediaSelected(e) {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
-  showToast(`${files.length}件のメディアを解析中...`);
+  showToast(`${files.length}件のメディアを追加中...`);
 
   for (const file of files) {
-    const { meta, uploadBundle } = await processSelectedMediaFile(file);
-    state.editorMedia.push(meta);
-    state.pendingUploadFiles.push(uploadBundle);
-
-    // 写真EXIFにGPSが含まれていればマルチスポットへ自動追加
-    if (meta.gps) {
-      state.editorSpots.push({
-        id: `spot_${meta.mediaId}`,
-        lat: meta.gps.lat,
-        lng: meta.gps.lng,
-        label: `写真地点 (${meta.capturedAt.slice(11, 16)})`,
-        mediaId: meta.mediaId
-      });
-    }
+    await addFileToEditorAndInsertAtCursor(file);
   }
-
   e.target.value = '';
-  renderEditorMediaPreview();
-  renderEditorSpots();
 }
 
 function renderEditorMediaPreview() {
@@ -490,15 +703,22 @@ function renderEditorMediaPreview() {
     div.className = 'preview-item';
     div.innerHTML = `
       ${m.type === 'video'
-        ? `<video src="${m.previewUrl || ''}" muted></video><span class="video-badge">🎬 動画</span>`
+        ? `<video src="${m.previewUrl || ''}" muted></video>`
         : `<img src="${m.previewUrl || ''}" alt="" />`}
-      ${m.gps ? `<span class="preview-gps-tag">📍GPS</span>` : ''}
+      <button type="button" class="preview-insert-btn">＋本文に挿入</button>
       <button type="button" class="preview-remove-btn" data-idx="${idx}">✕</button>
     `;
+    div.querySelector('.preview-insert-btn').addEventListener('click', () => {
+      insertMediaPlaceholderIntoTextarea(m.mediaId);
+      showToast('本文のカーソル位置へ写真を挿入しました');
+    });
     div.querySelector('.preview-remove-btn').addEventListener('click', () => {
       const removed = state.editorMedia.splice(idx, 1)[0];
       state.pendingUploadFiles = state.pendingUploadFiles.filter((p) => p.mediaId !== removed.mediaId);
       state.editorSpots = state.editorSpots.filter((s) => s.mediaId !== removed.mediaId);
+      // 本文中のプレースホルダも削除
+      const bodyEl = document.getElementById('entryBody');
+      bodyEl.value = bodyEl.value.replace(new RegExp(`\\n?!\\[media\\]\\(${removed.mediaId}\\)\\n?`, 'g'), '\n');
       renderEditorMediaPreview();
       renderEditorSpots();
     });
@@ -598,7 +818,7 @@ async function handleSaveEntry() {
     state.entries = await storage.getAllLocalEntries(state.config);
     refreshAllViews();
     updateSyncBadge();
-    showToast(res.synced ? '保存してGoogle Driveへ同期しました' : 'オフライン下書きに保存しました（通信復帰時に自動同期）');
+    showToast(res.synced ? '保存してGoogle Driveへ同期しました' : 'オフライン下書きに保存しました');
   } catch (err) {
     console.error(err);
     showToast(`保存エラー: ${err.message}`, 'danger');
@@ -620,7 +840,7 @@ async function handleDeleteEntry() {
 }
 
 // ==========================================================================
-// 6. ビュー描画（タイムライン / ◯年前の今日 / カレンダー / ヒートマップ / タグ）
+// 7. ビュー描画（ブログ風「文章・画像交互レイアウト」・タイムライン・カレンダー）
 // ==========================================================================
 function refreshAllViews() {
   renderOnThisDay();
@@ -644,13 +864,14 @@ function renderOnThisDay() {
   listEl.innerHTML = '';
 
   memories.forEach(async (m) => {
+    const cleanExcerpt = (m.body || '').replace(/!\[media\]\([^)]+\)/g, '[写真]').trim();
     const card = document.createElement('div');
     card.className = 'memory-card';
     card.innerHTML = `
       <div class="memory-card-info">
         <span class="memory-years-badge">${escapeHtml(m.yearsAgoLabel)} (${m.dateTime.slice(0, 10)})</span>
         <div class="memory-card-title">${escapeHtml(m.title || '無題の日記')}</div>
-        <div class="memory-card-excerpt">${escapeHtml(m.body || '')}</div>
+        <div class="memory-card-excerpt">${escapeHtml(cleanExcerpt)}</div>
       </div>
     `;
     const firstPhoto = (m.media || []).find((x) => x.type === 'photo');
@@ -677,7 +898,6 @@ function findOnThisDayEntries(baseDate = new Date(), dayWindow = 3) {
     const diffYears = currentYear - d.getFullYear();
     if (diffYears <= 0) continue;
 
-    // 同じ年の日付に置き換えて前後何日差か判定
     const anniversary = new Date(currentYear, d.getMonth(), d.getDate());
     const todayZero = new Date(currentYear, baseDate.getMonth(), baseDate.getDate());
     const diffDays = Math.round((anniversary - todayZero) / (1000 * 60 * 60 * 24));
@@ -715,7 +935,6 @@ function refreshTimeline() {
 
   state.filteredEntries = filtered;
 
-  // アクティブフィルタバー表示制御
   const filterBar = document.getElementById('activeFilterBar');
   const activeLabels = [];
   if (state.selectedDateFilter) activeLabels.push(`日付: ${state.selectedDateFilter}`);
@@ -736,7 +955,6 @@ function refreshTimeline() {
     return;
   }
 
-  // メディアギャラリーモード
   if (state.galleryMode) {
     const grid = document.createElement('div');
     grid.className = 'gallery-grid';
@@ -744,7 +962,6 @@ function refreshTimeline() {
       (entry.media || []).forEach(async (m) => {
         const item = document.createElement('div');
         item.className = 'media-thumb-wrap';
-        item.title = `${entry.dateTime.slice(0, 10)} ${entry.title || ''}`;
         const url = await storage.getMediaObjectUrl(`${m.mediaId}_thumb`, m.driveThumbId)
           || await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
         item.innerHTML = `
@@ -759,12 +976,12 @@ function refreshTimeline() {
     return;
   }
 
-  // 通常タイムラインカード描画
   filtered.forEach((entry) => {
     const card = document.createElement('article');
     card.className = 'entry-card';
 
-    const formattedBodyHtml = renderBodyWithWikiLinks(entry.body || '');
+    const cleanPreviewText = (entry.body || '').replace(/!\[media\]\([^)]+\)/g, '').trim();
+    const formattedBodyHtml = renderBodyWithWikiLinks(cleanPreviewText);
     const tagsHtml = (entry.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join('');
     const spotsHtml = (entry.spots || []).length > 0
       ? `<span class="spot-pill">📍 ${escapeHtml(entry.spots[0].label || '地図ピン')} (${entry.spots.length}地点)</span>`
@@ -784,7 +1001,6 @@ function refreshTimeline() {
       <div class="entry-footer-meta">${tagsHtml}${spotsHtml}</div>
     `;
 
-    // Wikiリンク [[YYYY-MM-DD]] クリック処理
     card.querySelectorAll('.wiki-link').forEach((link) => {
       link.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -796,7 +1012,6 @@ function refreshTimeline() {
     card.addEventListener('click', () => openEntryDetail(entry));
     listEl.appendChild(card);
 
-    // サムネイル遅延読込
     if (entry.media && entry.media.length > 0) {
       const strip = card.querySelector(`#strip_${entry.id}`);
       entry.media.slice(0, 4).forEach(async (m) => {
@@ -814,6 +1029,9 @@ function refreshTimeline() {
   });
 }
 
+/**
+ * 日記詳細画面：本文中の ![media](ID) を解析し「文章 → 写真 → 文章 → 写真」とブログのように交互描画
+ */
 async function openEntryDetail(entry) {
   state.activeDetailEntry = entry;
   document.getElementById('detailDateBadge').textContent = `${entry.dateTime.replace('T', ' ')}  ${entry.weather || ''} ${entry.mood || ''}`;
@@ -823,32 +1041,62 @@ async function openEntryDetail(entry) {
   bodyEl.innerHTML = `
     <h2>${escapeHtml(entry.title || '無題の日記')}</h2>
     <div class="entry-footer-meta">${tagsHtml}</div>
-    <div style="white-space: pre-wrap; line-height: 1.8;">${renderBodyWithWikiLinks(entry.body || '')}</div>
-    <div id="detailMediaContainer" style="display:flex; flex-direction:column; gap:12px; margin-top:10px;"></div>
+    <div id="blogFlowContainer" class="blog-flow-content"></div>
   `;
 
-  const mediaContainer = bodyEl.querySelector('#detailMediaContainer');
+  const flowContainer = bodyEl.querySelector('#blogFlowContainer');
+  const mediaMap = new Map((entry.media || []).map((m) => [m.mediaId, m]));
+  const renderedMediaIds = new Set();
+
+  // 本文を ![media](mediaId) で分割して交互にレンダリング
+  const parts = (entry.body || '').split(/(!\[media\]\([^)]+\))/g);
+  for (const part of parts) {
+    const match = part.match(/^!\[media\]\(([^)]+)\)$/);
+    if (match) {
+      const mediaId = match[1];
+      const m = mediaMap.get(mediaId);
+      if (m) {
+        renderedMediaIds.add(mediaId);
+        const fig = await createBlogMediaFigure(m);
+        if (fig) flowContainer.appendChild(fig);
+      }
+    } else if (part.trim()) {
+      const pDiv = document.createElement('div');
+      pDiv.className = 'blog-text-block';
+      pDiv.innerHTML = renderBodyWithWikiLinks(part.trim());
+      flowContainer.appendChild(pDiv);
+    }
+  }
+
+  // 本文中にプレースホルダがなかったメディアがあれば末尾に続けて表示
   for (const m of entry.media || []) {
-    const fullUrl = await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
-    if (!fullUrl) continue;
-    if (m.type === 'video') {
-      const v = document.createElement('video');
-      v.src = fullUrl;
-      v.controls = true;
-      v.playsInline = true;
-      v.style.width = '100%';
-      v.style.borderRadius = '8px';
-      mediaContainer.appendChild(v);
-    } else {
-      const img = document.createElement('img');
-      img.src = fullUrl;
-      img.style.width = '100%';
-      img.style.borderRadius = '8px';
-      mediaContainer.appendChild(img);
+    if (!renderedMediaIds.has(m.mediaId)) {
+      const fig = await createBlogMediaFigure(m);
+      if (fig) flowContainer.appendChild(fig);
     }
   }
 
   openModal('detailModal');
+}
+
+async function createBlogMediaFigure(m) {
+  const fullUrl = await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
+  if (!fullUrl) return null;
+  const fig = document.createElement('figure');
+  fig.className = 'blog-media-figure';
+  if (m.type === 'video') {
+    const v = document.createElement('video');
+    v.src = fullUrl;
+    v.controls = true;
+    v.playsInline = true;
+    fig.appendChild(v);
+  } else {
+    const img = document.createElement('img');
+    img.src = fullUrl;
+    img.alt = m.fileName || '';
+    fig.appendChild(img);
+  }
+  return fig;
 }
 
 function renderCalendar() {
@@ -858,7 +1106,7 @@ function renderCalendar() {
 
   const firstDay = new Date(state.calYear, state.calMonth, 1).getDay();
   const daysInMonth = new Date(state.calYear, state.calMonth + 1, 0).getDate();
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const todayStr = toLocalIsoString(new Date()).slice(0, 10);
 
   for (let i = 0; i < firstDay; i++) {
     const empty = document.createElement('div');
@@ -918,11 +1166,10 @@ function renderHeatmap() {
     countsByDate.set(d, (countsByDate.get(d) || 0) + 1);
   });
 
-  // 直近182日（26週）ヒートマップ
   const now = new Date();
   for (let i = 181; i >= 0; i--) {
     const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-    const key = dt.toISOString().slice(0, 10);
+    const key = toLocalIsoString(dt).slice(0, 10);
     const cnt = countsByDate.get(key) || 0;
     const cell = document.createElement('div');
     cell.className = 'heat-cell';
@@ -961,11 +1208,11 @@ function renderTagCloud() {
 }
 
 // ==========================================================================
-// 7. Leaflet 地図（マルチスポットピン ＆ 日別移動ルート描画）
+// 8. Leaflet 地図（マルチスポットピン ＆ 日別移動ルート描画）
 // ==========================================================================
 function initMaps() {
   if (!window.L) return;
-  const defaultCenter = [34.7024, 135.4959]; // 大阪周辺デフォルト
+  const defaultCenter = [34.7024, 135.4959];
 
   state.miniMap = L.map('miniMapContainer', { zoomControl: false }).setView(defaultCenter, 11);
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(state.miniMap);
@@ -979,7 +1226,6 @@ function initMaps() {
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(state.editorMap);
   state.editorMapLayer = L.layerGroup().addTo(state.editorMap);
 
-  // エディタ地図クリックで手動ピン追加
   state.editorMap.on('click', (e) => {
     state.editorSpots.push({
       id: `spot_manual_${Date.now()}`,
@@ -1017,12 +1263,10 @@ function renderAllMaps() {
         <div class="map-popup-card">
           <strong>${escapeHtml(entry.title || '無題')}</strong><br/>
           <small>${entry.dateTime.slice(0, 10)} / ${escapeHtml(spot.label || '')}</small>
-          <p style="font-size:12px; margin-top:4px;">${escapeHtml((entry.body || '').slice(0, 60))}...</p>
         </div>
       `);
     });
 
-    // 1日の複数スポットを足跡ルート線で結ぶ
     if (drawRoutes && routeCoords.length >= 2) {
       L.polyline(routeCoords, { color: '#e29568', weight: 3, dashArray: '6, 6' }).addTo(state.fullMapLayer);
     }
@@ -1045,7 +1289,7 @@ function syncEditorMapMarkers() {
 async function searchPlaceAndPan(query, mapInstance, addPinToEditor = false) {
   if (!query || !query.trim() || !mapInstance) return;
   try {
-    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query.trim())}&limit=1`);
+    const res = await fetch(`[https://nominatim.openstreetmap.org/search?format=json&q=$](https://nominatim.openstreetmap.org/search?format=json&q=$){encodeURIComponent(query.trim())}&limit=1`);
     const results = await res.json();
     if (!results.length) {
       showToast('場所が見つかりませんでした', 'danger');
@@ -1070,7 +1314,7 @@ async function searchPlaceAndPan(query, mapInstance, addPinToEditor = false) {
 }
 
 // ==========================================================================
-// 8. AI分析レポート ＆ 「◯年前の今日」レター生成
+// 9. AI分析レポート ＆ 「◯年前の今日」レター生成
 // ==========================================================================
 async function runWeeklyTrendAnalysis() {
   const box = document.getElementById('aiResultBox');
@@ -1096,117 +1340,107 @@ async function runOnThisDayLetter() {
 }
 
 // ==========================================================================
-// 9. みてね一括メディア取り込み / Diarium(ver03クリーンインポート) / エクスポート
+// 10. ブログ形式HTMLエクスポート（文章＋写真埋め込み） ＆ Diariumインポート
 // ==========================================================================
-/**
- * MyDiarySync ver04 - 写真・動画一括取り込み（同日の既存日記への自動合体 ＆ 高速一括Drive同期）
- */
-async function handleBulkMediaImport(e) {
-  const files = Array.from(e.target.files || []);
-  if (!files.length) return;
-  showToast(`${files.length}件のメディアを撮影日ごとに解析中...`);
+function blobToDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
 
-  try {
-    const userId = storage.getCurrentUserId();
-    const rootName = state.config.driveFolderName || 'MyDiarySync_Data';
-    const groupedByDate = new Map(); // 'YYYY-MM-DD' -> [{ meta, uploadBundle }]
+async function exportAsBlogHtml() {
+  const monthFilter = document.getElementById('exportBlogMonth').value; // 'YYYY-MM' または ''
+  const targetEntries = state.entries
+    .filter((e) => !monthFilter || e.dateTime.startsWith(monthFilter))
+    .slice()
+    .sort((a, b) => new Date(a.dateTime) - new Date(b.dateTime)); // 古い順（日記帳順）
 
-    for (const file of files) {
-      const processed = await processSelectedMediaFile(file);
-      const dayKey = processed.meta.capturedAt.slice(0, 10);
-      if (!groupedByDate.has(dayKey)) groupedByDate.set(dayKey, []);
-      groupedByDate.get(dayKey).push(processed);
-    }
+  if (!targetEntries.length) {
+    showToast('指定された期間の日記が見つかりません', 'danger');
+    return;
+  }
 
-    let mergedDays = 0;
-    let createdDays = 0;
+  showToast(`${targetEntries.length}件の日記と写真をブログHTMLに編集中...`);
 
-    for (const [dayKey, items] of groupedByDate.entries()) {
-      const yyyy = dayKey.slice(0, 4);
-      const mm = dayKey.slice(5, 7);
-      const mediaFolder = `${rootName}/media/${yyyy}/${mm}`;
+  const articlesHtml = [];
+  for (const entry of targetEntries) {
+    const mediaMap = new Map((entry.media || []).map((m) => [m.mediaId, m]));
+    const usedIds = new Set();
+    const parts = (entry.body || '').split(/(!\[media\]\([^)]+\))/g);
+    const blocks = [];
 
-      // 1. オンライン時はDriveの media/YYYY/MM へアップロードしてdriveFileIdを確定
-      for (const item of items) {
-        if (storage.isLoggedIn() && navigator.onLine) {
-          if (item.uploadBundle.originalBlob) {
-            const upOrig = await storage.uploadMediaBlob(mediaFolder, item.uploadBundle.fileName, item.uploadBundle.originalBlob);
-            item.meta.driveFileId = upOrig.id;
-          }
-          if (item.uploadBundle.thumbBlob) {
-            const upThumb = await storage.uploadMediaBlob(mediaFolder, `thumb_${item.uploadBundle.fileName}.jpg`, item.uploadBundle.thumbBlob);
-            item.meta.driveThumbId = upThumb.id;
+    for (const part of parts) {
+      const match = part.match(/^!\[media\]\(([^)]+)\)$/);
+      if (match) {
+        const m = mediaMap.get(match[1]);
+        if (m && m.type === 'photo') {
+          usedIds.add(m.mediaId);
+          const blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+          if (blob) {
+            const dataUrl = await blobToDataUrl(blob);
+            blocks.push(`<figure><img src="${dataUrl}" alt="" /></figure>`);
           }
         }
+      } else if (part.trim()) {
+        blocks.push(`<p>${escapeHtml(part.trim()).replace(/\n/g, '<br>')}</p>`);
       }
-
-      const cleanNewMedia = items.map(({ meta: { previewUrl, isNew, ...rest } }) => rest);
-      const newSpots = items
-        .filter((x) => x.meta.gps)
-        .map((x) => ({
-          id: `spot_${x.meta.mediaId}`,
-          lat: x.meta.gps.lat,
-          lng: x.meta.gps.lng,
-          label: `撮影地点 (${dayKey})`,
-          mediaId: x.meta.mediaId
-        }));
-
-      // 2. 同じ日付（YYYY-MM-DD）の既存日記があるか検索し、あればそこへ合体
-      const existingEntry = state.entries.find((ent) => ent.dateTime.startsWith(dayKey));
-      let targetRecord;
-
-      if (existingEntry) {
-        targetRecord = {
-          ...existingEntry,
-          media: [...(existingEntry.media || []), ...cleanNewMedia],
-          spots: [...(existingEntry.spots || []), ...newSpots],
-          updatedAt: Date.now()
-        };
-        mergedDays++;
-      } else {
-        targetRecord = {
-          id: `import_media_${dayKey}_${Date.now()}_${createdDays}`,
-          dateTime: `${dayKey}T12:00`,
-          title: `${dayKey} のアルバム記録`,
-          body: `写真・動画 ${items.length}件を取り込みました。`,
-          tags: ['アルバム取込'],
-          mood: '🙂',
-          weather: '☀️',
-          media: cleanNewMedia,
-          spots: newSpots,
-          createdAt: Date.now(),
-          updatedAt: Date.now()
-        };
-        createdDays++;
-      }
-
-      await storage._idbPut('entries', {
-        ...targetRecord,
-        userId,
-        storageKey: `${userId}::${targetRecord.id}`
-      });
     }
 
-    // 3. ローカル一覧を更新し、最後に1回だけまとめてdiary_entries.jsonへ反映
-    state.entries = await storage.getAllLocalEntries(state.config);
-    refreshAllViews();
-
-    if (storage.isLoggedIn() && navigator.onLine) {
-      await storage.uploadTextFile(
-        rootName,
-        'diary_entries.json',
-        JSON.stringify({ version: '04', updatedAt: Date.now(), entries: state.entries }, null, 2),
-        'application/json'
-      );
-      updateSyncBadge();
+    for (const m of entry.media || []) {
+      if (!usedIds.has(m.mediaId) && m.type === 'photo') {
+        const blob = await storage.getCachedMediaBlob(m.mediaId) || await storage.getCachedMediaBlob(`${m.mediaId}_thumb`);
+        if (blob) {
+          const dataUrl = await blobToDataUrl(blob);
+          blocks.push(`<figure><img src="${dataUrl}" alt="" /></figure>`);
+        }
+      }
     }
 
-    showToast(`完了：既存日記 ${mergedDays}日分に合体・新規 ${createdDays}日分を作成しました！`);
-  } catch (err) {
-    console.error(err);
-    showToast(`メディア取込エラー: ${err.message}`, 'danger');
+    const tags = (entry.tags || []).map((t) => `<span class="tag">#${escapeHtml(t)}</span>`).join(' ');
+    articlesHtml.push(`
+      <article>
+        <div class="meta">${entry.dateTime.replace('T', ' ')} ${entry.weather || ''} ${entry.mood || ''}</div>
+        <h2>${escapeHtml(entry.title || '無題の日記')}</h2>
+        <div class="tags">${tags}</div>
+        <div class="content">${blocks.join('\n')}</div>
+      </article>
+    `);
   }
-  e.target.value = '';
+
+  const label = monthFilter || '全期間';
+  const htmlDoc = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>MyDiarySync ブログアーカイブ（${label}）</title>
+<style>
+  body { font-family: "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; background: #fafafa; color: #222; line-height: 1.85; }
+  header { text-align: center; border-bottom: 2px solid #e29568; padding-bottom: 20px; margin-bottom: 40px; }
+  article { background: #fff; border-radius: 12px; padding: 28px; margin-bottom: 32px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); page-break-inside: avoid; }
+  .meta { color: #777; font-size: 0.9rem; }
+  h2 { margin: 6px 0 10px; font-size: 1.35rem; color: #111; }
+  .tags { margin-bottom: 16px; }
+  .tag { display: inline-block; background: #f1f5f9; color: #0284c7; padding: 2px 10px; border-radius: 999px; font-size: 0.8rem; margin-right: 6px; }
+  figure { margin: 18px 0; text-align: center; }
+  img { max-width: 100%; max-height: 520px; border-radius: 8px; }
+  p { margin: 14px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>📔 MyDiarySync 日記アーカイブ（${label}）</h1>
+  <p>出力日: ${toLocalIsoString(new Date()).slice(0, 10)} / 全 ${targetEntries.length} 件</p>
+</header>
+${articlesHtml.join('\n')}
+</body>
+</html>`;
+
+  const blob = new Blob([htmlDoc], { type: 'text/html' });
+  downloadBlob(blob, `MyDiarySync_Blog_${label}.html`);
+  showToast('ブログ形式HTMLを出力しました！');
 }
 
 async function handleDiariumImport(e) {
@@ -1216,7 +1450,7 @@ async function handleDiariumImport(e) {
   let importedCount = 0;
 
   const replaceExisting = confirm(
-    '既存の「Diarium移行」データを一度クリアしてから、今回のJSONで綺麗に再インポートしますか？\n（「OK」を押すと重複や空データを消去して入れ直します）'
+    '既存の「Diarium移行」データを一度クリアしてから、今回のJSONで綺麗に再インポートしますか？'
   );
 
   showToast('Diariumデータを解析中...');
@@ -1225,7 +1459,6 @@ async function handleDiariumImport(e) {
     const userId = storage.getCurrentUserId();
     const now = Date.now();
 
-    // 既存のDiarium移行データをクリアする場合
     if (replaceExisting) {
       const currentAll = await storage._idbGetAll('entries');
       for (const old of currentAll) {
@@ -1240,17 +1473,15 @@ async function handleDiariumImport(e) {
       const list = Array.isArray(data) ? data : (data.entries || []);
 
       for (const item of list) {
-        const rawDate = item.date || item.dateTime || new Date().toISOString();
+        const rawDate = item.date || item.dateTime || toLocalIsoString(new Date());
         const dt = rawDate.slice(0, 16);
         const dateTime = dt.includes('T') ? dt : `${dt}T20:00`;
 
-        // Diarium特有の "html" フィールドを改行付きプレーンテキストへ変換
         let plainBody = item.text || item.body || '';
         if (!plainBody && item.html) {
           plainBody = htmlToCleanText(item.html);
         }
 
-        // 本文やheading内の "#タグ" をすべて自動抽出してタグ配列へ統合
         const tagSet = new Set(['Diarium移行']);
         if (Array.isArray(item.tags)) {
           item.tags.forEach((t) => { if (t) tagSet.add(String(t).replace(/^#/, '').trim()); });
@@ -1263,16 +1494,12 @@ async function handleDiariumImport(e) {
         const hashtagMatches = `${rawHeading} ${plainBody}`.match(/#([^\s#、。,.!?！？]+)/g) || [];
         hashtagMatches.forEach((m) => tagSet.add(m.replace(/^#/, '').trim()));
 
-        // headingが「#タグだけ」または「本文冒頭の単なる切り抜き」の場合はタイトル重複を整理
         let cleanTitle = rawHeading;
         const headingWithoutTags = rawHeading.replace(/#[^\s#]+/g, '').trim();
-        if (!headingWithoutTags) {
-          cleanTitle = `${rawDate.slice(0, 10)} の記録`;
-        } else if (plainBody.startsWith(rawHeading)) {
+        if (!headingWithoutTags || plainBody.startsWith(rawHeading)) {
           cleanTitle = `${rawDate.slice(0, 10)} の記録`;
         }
 
-        // 位置情報（latitude/longitude または location オブジェクト対応）
         const spots = [];
         const lat = item.latitude ?? item.location?.latitude ?? item.location?.lat;
         const lng = item.longitude ?? item.location?.longitude ?? item.location?.lng;
@@ -1285,7 +1512,6 @@ async function handleDiariumImport(e) {
           });
         }
 
-        // 評価(rating)があれば気分アイコンへ変換
         let mood = '🙂';
         if (typeof item.rating === 'number') {
           if (item.rating >= 5) mood = '😄';
@@ -1316,46 +1542,18 @@ async function handleDiariumImport(e) {
         });
         importedCount++;
       }
-    } else if (file.name.endsWith('.csv')) {
-      const lines = text.split(/\r?\n/).filter(Boolean);
-      for (let i = 1; i < lines.length; i++) {
-        const cols = lines[i].split(',');
-        if (cols.length < 2) continue;
-        const datePart = cols[0].replace(/"/g, '').trim();
-        const heading = (cols[1] || '').replace(/"/g, '').trim();
-        const body = (cols.slice(2).join(',') || '').replace(/^"|"$/g, '');
-        const entry = {
-          id: `diarium_csv_${now}_${importedCount}`,
-          dateTime: datePart.includes('T') ? datePart.slice(0, 16) : `${datePart.slice(0, 10)}T20:00`,
-          title: heading,
-          body,
-          tags: ['Diarium移行'],
-          mood: '🙂',
-          weather: '☀️',
-          media: [],
-          spots: [],
-          createdAt: now,
-          updatedAt: now
-        };
-        await storage._idbPut('entries', {
-          ...entry,
-          userId,
-          storageKey: `${userId}::${entry.id}`
-        });
-        importedCount++;
-      }
     }
 
     state.entries = await storage.getAllLocalEntries(state.config);
     refreshAllViews();
-    showToast(`Diariumデータ ${importedCount}件を綺麗に取り込みました！Driveへ同期します...`);
+    showToast(`Diariumデータ ${importedCount}件を取り込みました！Driveへ同期します...`);
 
     if (storage.isLoggedIn() && navigator.onLine) {
       const rootName = state.config.driveFolderName || 'MyDiarySync_Data';
       await storage.uploadTextFile(
         rootName,
         'diary_entries.json',
-        JSON.stringify({ version: '03', updatedAt: Date.now(), entries: state.entries }, null, 2),
+        JSON.stringify({ version: '05', updatedAt: Date.now(), entries: state.entries }, null, 2),
         'application/json'
       );
       updateSyncBadge();
@@ -1378,8 +1576,8 @@ function htmlToCleanText(htmlStr) {
 }
 
 function exportAllAsJson() {
-  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), entries: state.entries }, null, 2)], { type: 'application/json' });
-  downloadBlob(blob, `MyDiarySync_Backup_${new Date().toISOString().slice(0, 10)}.json`);
+  const blob = new Blob([JSON.stringify({ exportedAt: toLocalIsoString(new Date()), entries: state.entries }, null, 2)], { type: 'application/json' });
+  downloadBlob(blob, `MyDiarySync_Backup_${toLocalIsoString(new Date()).slice(0, 10)}.json`);
 }
 
 function exportAllAsMarkdown() {
@@ -1387,7 +1585,7 @@ function exportAllAsMarkdown() {
     `# ${e.dateTime.replace('T', ' ')} ${e.title || '無題'}\nタグ: ${(e.tags || []).map((t) => `#${t}`).join(' ')}\n\n${e.body || ''}\n\n---\n`
   ).join('\n');
   const blob = new Blob([md], { type: 'text/markdown' });
-  downloadBlob(blob, `MyDiarySync_Export_${new Date().toISOString().slice(0, 10)}.md`);
+  downloadBlob(blob, `MyDiarySync_Export_${toLocalIsoString(new Date()).slice(0, 10)}.md`);
 }
 
 function downloadBlob(blob, filename) {
@@ -1398,7 +1596,7 @@ function downloadBlob(blob, filename) {
 }
 
 // ==========================================================================
-// 10. Android Web Share Target 受信 ＆ ネイティブ共有送信 / 生体認証
+// 11. Android Web Share Target / ネイティブ共有 / 生体認証 / 設定ユーティリティ
 // ==========================================================================
 async function checkIncomingShareTarget() {
   const params = new URLSearchParams(window.location.search);
@@ -1424,21 +1622,8 @@ async function checkIncomingShareTarget() {
   openEditorForNew({ title: payload.title, body: payload.text });
   if (payload.files && payload.files.length > 0) {
     for (const file of payload.files) {
-      const { meta, uploadBundle } = await processSelectedMediaFile(file);
-      state.editorMedia.push(meta);
-      state.pendingUploadFiles.push(uploadBundle);
-      if (meta.gps) {
-        state.editorSpots.push({
-          id: `spot_${meta.mediaId}`,
-          lat: meta.gps.lat,
-          lng: meta.gps.lng,
-          label: '共有写真地点',
-          mediaId: meta.mediaId
-        });
-      }
+      await addFileToEditorAndInsertAtCursor(file);
     }
-    renderEditorMediaPreview();
-    renderEditorSpots();
   }
   showToast('他のアプリから共有されたデータを受け取りました');
 }
@@ -1452,7 +1637,7 @@ async function shareCurrentEntryNative() {
   try {
     await navigator.share({
       title: entry.title || '日記の記録',
-      text: `${entry.dateTime.slice(0, 10)}\n${entry.title || ''}\n\n${entry.body || ''}`
+      text: `${entry.dateTime.slice(0, 10)}\n${entry.title || ''}\n\n${(entry.body || '').replace(/!\[media\]\([^)]+\)/g, '')}`
     });
   } catch {/* キャンセル時は無視 */}
 }
@@ -1467,7 +1652,7 @@ async function registerWebAuthnCredential() {
     const cred = await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'MyDiarySync ver03' },
+        rp: { name: 'MyDiarySync ver05' },
         user: {
           id: new TextEncoder().encode(storage.getCurrentUserId()),
           name: storage.userProfile?.email || 'user@mydiarysync',
@@ -1507,9 +1692,6 @@ async function unlockWithWebAuthn() {
   }
 }
 
-// ==========================================================================
-// 11. 設定フォーム・ユーティリティ
-// ==========================================================================
 function populateSettingsForm() {
   document.getElementById('cfgGoogleClientId').value = state.config.googleClientId || '';
   document.getElementById('cfgDriveFolderName').value = state.config.driveFolderName || 'MyDiarySync_Data';
@@ -1558,7 +1740,6 @@ function switchMobileTab(target, forceMapFull = false) {
       el.classList.toggle('hidden', target !== 'map');
     } else {
       el.classList.toggle('mobile-active', key === target);
-      el.classList.toggle('active-mobile-hide', key !== target);
     }
   });
 
