@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>MyDiarySync ver05 - プライベート日記＆思い出マップ</title>
+  <title>MyDiarySync ver08 - プライベート日記＆思い出マップ</title>
   <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
@@ -30,7 +30,7 @@
   <!-- ヘッダー -->
   <header class="app-header">
     <div class="header-left">
-      <div class="app-logo">📔 <strong>MyDiarySync</strong> <small>ver05</small></div>
+      <div class="app-logo">📔 <strong>MyDiarySync</strong> <small>ver08</small></div>
       <span id="syncStatusBadge" class="sync-badge offline">● ローカル</span>
     </div>
     <div class="header-right">
@@ -128,7 +128,7 @@
       </section>
     </aside>
 
-    <!-- フル地図ペイン（拡大時・モバイル地図タブ時） -->
+    <!-- フル地図ペイン -->
     <section id="paneMapFull" class="map-full-pane hidden">
       <div class="map-toolbar">
         <input type="text" id="inputMapPlaceSearch" class="form-input" placeholder="場所名で地図を移動（例：大阪城、十三駅）" />
@@ -152,20 +152,21 @@
     <button class="nav-item" data-target="search">🔍<span>検索・タグ</span></button>
   </nav>
 
-  <!-- 日記作成・編集モーダル -->
+  <!-- 日記作成・編集モーダル（ver08: スマホ最適化・省スペース高機能レイアウト） -->
   <div id="editorModal" class="modal hidden">
     <div class="modal-backdrop" data-close="editorModal"></div>
-    <div class="modal-dialog modal-lg">
-      <div class="modal-header">
-        <h3 id="editorModalTitle">新しい日記</h3>
-        <div class="modal-header-actions">
-          <button type="button" id="btnDeleteEntry" class="btn btn-danger btn-sm hidden">削除</button>
-          <button type="button" class="btn btn-icon-sm" data-close="editorModal">✕</button>
+    <div class="modal-dialog modal-lg editor-dialog">
+      <div class="modal-body editor-body-compact">
+        <!-- 1行目：日時・気分天気オプションボタン・削除・閉じる（タイトルバー廃止で1行集約） -->
+        <div class="editor-top-bar">
+          <input type="datetime-local" id="entryDateTime" class="form-input editor-dt-input" />
+          <button type="button" id="btnToggleMoodWeather" class="btn btn-xs btn-secondary" title="気分・天気を選択">🙂☀️</button>
+          <button type="button" id="btnDeleteEntry" class="btn btn-xs btn-danger hidden">削除</button>
+          <button type="button" class="btn btn-xs editor-close-btn" data-close="editorModal" aria-label="閉じる">✕</button>
         </div>
-      </div>
-      <div class="modal-body">
-        <div class="editor-meta-row">
-          <input type="datetime-local" id="entryDateTime" class="form-input" />
+
+        <!-- 気分・天気オプションドロワー（ボタンを押した時だけ表示） -->
+        <div id="moodWeatherDrawer" class="mood-weather-drawer hidden">
           <div id="moodPicker" class="picker-group">
             <button type="button" data-mood="😄">😄</button>
             <button type="button" data-mood="🙂" class="selected">🙂</button>
@@ -182,36 +183,50 @@
           </div>
         </div>
 
-        <input type="text" id="entryTitle" class="form-input" placeholder="タイトル（空欄でも保存できます）" />
+        <!-- 2行目：タイトル -->
+        <input type="text" id="entryTitle" class="form-input editor-title-input" placeholder="タイトル" />
 
-        <div class="editor-toolbar">
-          <button type="button" id="btnInsertTemplate" class="btn btn-xs">📋 テンプレート挿入</button>
-          <button type="button" id="btnAiFormatDiary" class="btn btn-xs btn-accent">✨ AIで文章整形＆タグ提案</button>
-          <label class="btn btn-xs btn-secondary">
-            📎 写真・動画ファイル選択
-            <input type="file" id="entryMediaFiles" accept="image/*,video/*" multiple hidden />
-          </label>
-          <button type="button" id="btnToggleEditorMap" class="btn btn-xs">📍 地図ピン追加</button>
-        </div>
+        <!-- 3行目：大きく確保した本文エリア -->
+        <textarea id="entryBody" class="form-textarea editor-main-textarea" placeholder="今日の出来事を自由に記録..."></textarea>
 
-        <!-- その日に撮影した写真・動画候補ピッカー -->
-        <div class="day-candidates-box">
-          <div class="day-candidates-header">
-            <span id="dayCandidatesTitle">📷 この日に撮影した写真・動画候補</span>
-            <div class="day-candidates-actions">
-              <button type="button" id="btnConnectPhotoFolderQuick" class="btn btn-xs btn-secondary">📂 フォルダ連携</button>
-              <button type="button" id="btnRefreshDayCandidates" class="btn btn-xs">🔄 再スキャン</button>
-            </div>
-          </div>
+        <!-- 4行目：コンパクトな写真候補サムネイル帯（または小さな連携ボタン） -->
+        <div id="dayCandidatesBar" class="day-candidates-compact">
           <div id="dayCandidatesGrid" class="day-candidates-grid"></div>
+          <div class="day-candidates-mini-actions">
+            <button type="button" id="btnConnectPhotoFolderQuick" class="btn btn-xs btn-secondary">📂 連携</button>
+            <button type="button" id="btnRefreshDayCandidates" class="btn btn-xs">🔄</button>
+          </div>
         </div>
 
-        <textarea id="entryBody" class="form-textarea" rows="9" placeholder="今日の出来事を自由に書いてください。上の写真候補や添付サムネイルから「＋本文に挿入」を押すと、文章と写真をブログのように交互配置できます。"></textarea>
-
-        <!-- 添付済みメディア一覧（本文への挿入・削除） -->
+        <!-- 添付済みメディアサムネイル -->
         <div id="editorMediaPreview" class="media-preview-grid"></div>
 
-        <!-- スポット・地図設定 -->
+        <!-- 5行目：短縮アイコンツールバー（タグ・AI・写真・地図・定型） -->
+        <div class="editor-compact-toolbar">
+          <button type="button" id="btnToggleTagDrawer" class="btn btn-xs btn-secondary">🏷️ タグ</button>
+          <button type="button" id="btnAiFormatDiary" class="btn btn-xs btn-accent">✨ AI整形</button>
+          <label class="btn btn-xs btn-secondary">
+            📎 写真
+            <input type="file" id="entryMediaFiles" accept="image/*,video/*" multiple hidden />
+          </label>
+          <button type="button" id="btnToggleEditorMap" class="btn btn-xs">📍 地図</button>
+          <button type="button" id="btnInsertTemplate" class="btn btn-xs">📋 定型</button>
+        </div>
+
+        <!-- 選択中タグバッジ表示 -->
+        <div id="selectedTagsPreview" class="selected-tags-row"></div>
+
+        <!-- 複数選択式タグピッカー＆新規タグ追加ドロワー -->
+        <div id="tagPickerDrawer" class="tag-picker-drawer hidden">
+          <div id="existingTagsMultiSelect" class="tag-multiselect-grid"></div>
+          <div class="tag-add-row">
+            <input type="text" id="inputNewTagInline" class="form-input" placeholder="新しいタグ名を入力..." />
+            <button type="button" id="btnAddNewTagInline" class="btn btn-xs btn-primary">＋追加</button>
+          </div>
+          <input type="hidden" id="entryTagsInput" />
+        </div>
+
+        <!-- スポット・地図設定（📍地図ボタンを押した時だけ展開） -->
         <div id="extractedSpotsList" class="spots-chip-list"></div>
         <div id="editorMapWrapper" class="hidden">
           <div class="btn-row">
@@ -220,17 +235,16 @@
           </div>
           <div id="editorMapContainer" class="editor-map"></div>
         </div>
-
-        <input type="text" id="entryTagsInput" class="form-input" placeholder="タグ（スペース区切り 例: 日常 家族 バドミントン）" />
       </div>
-      <div class="modal-footer">
-        <button type="button" class="btn btn-secondary" data-close="editorModal">キャンセル</button>
-        <button type="button" id="btnSaveEntry" class="btn btn-primary">💾 保存して同期</button>
+
+      <div class="modal-footer editor-compact-footer">
+        <button type="button" class="btn btn-secondary btn-sm" data-close="editorModal">戻る</button>
+        <button type="button" id="btnSaveEntry" class="btn btn-primary btn-sm">💾 保存・同期</button>
       </div>
     </div>
   </div>
 
-  <!-- 日記詳細モーダル（ブログ風交互表示） -->
+  <!-- 日記詳細モーダル -->
   <div id="detailModal" class="modal hidden">
     <div class="modal-backdrop" data-close="detailModal"></div>
     <div class="modal-dialog modal-lg">
@@ -297,7 +311,7 @@
 
         <div class="setting-group">
           <h4>3. ブログ形式HTML出力（文章＋写真埋め込み）</h4>
-          <p class="muted-text">指定した年月（または全期間）の日記を、高画質写真を埋め込んだ1つのHTMLファイルとして出力します。ブラウザで開いてそのまま閲覧・PDF印刷できます。</p>
+          <p class="muted-text">指定した年月（または全期間）の日記を、高画質写真を埋め込んだ1つのHTMLファイルとして出力します。</p>
           <div class="btn-row">
             <input type="month" id="exportBlogMonth" class="form-input" style="max-width: 180px;" title="空欄なら全期間" />
             <button type="button" id="btnExportBlogHtml" class="btn btn-primary btn-sm">📰 ブログ形式HTMLで書き出し</button>
