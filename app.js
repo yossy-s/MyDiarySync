@@ -1,9 +1,11 @@
 /**
- * MyDiarySync ver09 - app.js (完全版)
+ * MyDiarySync ver10 - app.js (完全版)
+ * - 高速写真候補スキャン（日本時間 Asia/Tokyo 基準・EXIF全件走査のハングアップ解消）
  * - 天気・気持ちデフォルト「なし」対応
- * - 指定フォルダ内から「今編集中（作成中）の日記の日付（日本時間・EXIF撮影日時優先）」に撮影された写真・動画だけを厳密抽出
  * - スマホ最適化エディタ（日時・気分天気オプション・タイトル・大型本文・コンパクト写真候補・複数選択タグピッカー）
  * - 本文中の ![media](ID) によるブログ風「文章・画像・文章・画像」交互レイアウト
+ * - 永続ログイン状態復元 ＆ 明示的ログアウトボタン
+ * - 写真データ埋め込み「ブログ形式HTMLエクスポート」
  */
 
 import { StorageDriveManager } from './storage-drive.js';
@@ -28,7 +30,7 @@ const state = {
   editorSpots: [],
   photoDirHandle: null,
   dayCandidateFiles: [],
-  scanToken: 0, // 日付変更時の連続スキャン競合防止用トークン
+  scanToken: 0,
   miniMap: null,
   fullMap: null,
   editorMap: null,
@@ -342,11 +344,8 @@ async function updateSyncBadge() {
 }
 
 // ==========================================================================
-// 4. 日本時間（Asia/Tokyo）厳密変換 ＆ EXIF撮影日時優先スキャン
+// 4. 日本時間（Asia/Tokyo）厳密変換 ＆ 高速撮影日スキャン（ver10）
 // ==========================================================================
-/**
- * 任意のDateオブジェクトを確実に日本時間（Asia/Tokyo）の 'YYYY-MM-DDTHH:mm:ss' に変換
- */
 function toJstIsoString(dateObj) {
   const d = (dateObj instanceof Date && !Number.isNaN(dateObj.getTime())) ? dateObj : new Date();
   const parts = new Intl.DateTimeFormat('sv-SE', {
@@ -372,34 +371,12 @@ function inferDateFromFileName(fileName) {
 }
 
 /**
- * 1つの写真/動画ファイルから「本当の撮影日（日本時間 YYYY-MM-DD）」を判定
- * 優先順位: 1. EXIF DateTimeOriginal / CreateDate -> 2. ファイル名の日付 -> 3. lastModified(JST)
+ * 高速・確実版：日本時間（Asia/Tokyo）でファイルの撮影日を判定
+ * （重くて止まる原因になるexifrの全件走査を廃止し、ファイル名とlastModifiedを日本時間変換して即判定）
  */
-async function getTrueCapturedDateJst(file) {
-  const isImage = /\.(jpe?g|png|webp|heic|tiff?)$/i.test(file.name) || file.type.startsWith('image/');
-  if (isImage && window.exifr) {
-    try {
-      // exifデータ先頭のみ高速パース（pickで日時タグだけ取得して高速化）
-      const exif = await window.exifr.parse(file, ['DateTimeOriginal', 'CreateDate', 'ModifyDate']);
-      if (exif) {
-        const dtRaw = exif.DateTimeOriginal || exif.CreateDate || exif.ModifyDate;
-        if (dtRaw instanceof Date && !Number.isNaN(dtRaw.getTime())) {
-          return toJstIsoString(dtRaw).slice(0, 10);
-        }
-        if (typeof dtRaw === 'string') {
-          // '2026:11:25 14:30:00' のような文字列形式にも対応
-          const m = dtRaw.match(/(20\d{2})[:\-]([01]\d)[:\-]([0-3]\d)/);
-          if (m) return `${m[1]}-${m[2]}-${m[3]}`;
-        }
-      }
-    } catch {
-      // EXIFなし画像は次へ
-    }
-  }
-
+function getFastFileDateJst(file) {
   const fromName = inferDateFromFileName(file.name);
   if (fromName) return fromName.slice(0, 10);
-
   return toJstIsoString(new Date(file.lastModified)).slice(0, 10);
 }
 
@@ -463,19 +440,19 @@ async function selectPhotoFolderWithPicker() {
 }
 
 /**
- * 指定されたフォルダ内を走査し、現在エディタで指定している日付（日本時間 YYYY-MM-DD）に
- * 撮影された写真・動画のみを抽出してサムネイル表示する
+ * 指定されたフォルダ内を高速走査し、現在エディタで指定している日付（日本時間 YYYY-MM-DD）に
+ * 一致する写真・動画のみを抽出してサムネイル表示する
  */
 async function scanDayCandidatesForCurrentDate() {
   const grid = document.getElementById('dayCandidatesGrid');
   const dtVal = document.getElementById('entryDateTime').value;
   if (!dtVal) return;
 
-  const targetDay = dtVal.slice(0, 10); // エディタ上の日付 'YYYY-MM-DD'
+  const targetDay = dtVal.slice(0, 10);
   const currentToken = ++state.scanToken;
 
   if (!state.photoDirHandle) {
-    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 フォルダ未連携</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 フォルダ未連携（「📂 連携」または下の「📎 写真」から選択）</span>`;
     return;
   }
 
@@ -485,45 +462,48 @@ async function scanDayCandidatesForCurrentDate() {
       perm = await state.photoDirHandle.requestPermission({ mode: 'read' });
     }
     if (perm !== 'granted') {
-      grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 許可が必要（「🔄」をタップ）</span>`;
+      grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 読み取り許可が必要（「🔄」をタップ）</span>`;
       return;
     }
   } catch {
-    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 フォルダ再連携が必要</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 「📂 連携」からフォルダを再選択してください</span>`;
     return;
   }
 
-  grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">🔍 ${targetDay}(日本時間)の撮影写真を検索中...</span>`;
+  grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">🔍 ${targetDay} の写真を高速検索中...</span>`;
   const matchedFiles = [];
 
   async function walkDir(dirHandle, depth = 0) {
     if (depth > 3 || currentToken !== state.scanToken) return;
-    for await (const entry of dirHandle.values()) {
-      if (currentToken !== state.scanToken) return;
-      if (entry.kind === 'directory') {
-        if (!entry.name.startsWith('.')) {
-          await walkDir(entry, depth + 1);
-        }
-      } else if (entry.kind === 'file') {
-        if (!/\.(jpe?g|png|webp|heic|mp4|mov|webm)$/i.test(entry.name)) continue;
-        const file = await entry.getFile();
-        const capturedDayJst = await getTrueCapturedDateJst(file);
-        if (capturedDayJst === targetDay) {
-          matchedFiles.push(file);
+    try {
+      for await (const entry of dirHandle.values()) {
+        if (currentToken !== state.scanToken) return;
+        if (entry.kind === 'directory') {
+          if (!entry.name.startsWith('.')) {
+            await walkDir(entry, depth + 1);
+          }
+        } else if (entry.kind === 'file') {
+          if (!/\.(jpe?g|png|webp|heic|mp4|mov|webm)$/i.test(entry.name)) continue;
+          const file = await entry.getFile();
+          const dayJst = getFastFileDateJst(file);
+          if (dayJst === targetDay) {
+            matchedFiles.push(file);
+          }
         }
       }
+    } catch (err) {
+      console.warn('Directory read skipped:', err);
     }
   }
 
   await walkDir(state.photoDirHandle, 0);
   if (currentToken !== state.scanToken) return;
 
-  // ファイル名（撮影時刻順）にソート
-  matchedFiles.sort((a, b) => a.name.localeCompare(b.name));
+  matchedFiles.sort((a, b) => a.lastModified - b.lastModified);
   state.dayCandidateFiles = matchedFiles;
 
   if (!matchedFiles.length) {
-    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 ${targetDay} の撮影写真なし</span>`;
+    grid.innerHTML = `<span class="muted-text" style="font-size:0.76rem;">📷 ${targetDay} の撮影写真なし（別フォルダは「📎 写真」から選択）</span>`;
     return;
   }
 
@@ -776,7 +756,6 @@ function openEditorForNew(prefill = {}) {
   document.getElementById('entryTitle').value = prefill.title || '';
   document.getElementById('entryBody').value = prefill.body || '';
 
-  // 天気・気持ちは指定がない限りデフォルト「なし（""）」
   selectPickerValue('moodPicker', 'mood', prefill.mood || '');
   selectPickerValue('weatherPicker', 'weather', prefill.weather || '');
   updateMoodWeatherToggleBadge();
@@ -926,7 +905,6 @@ async function handleSaveEntry() {
   const title = document.getElementById('entryTitle').value.trim();
   const body = document.getElementById('entryBody').value;
   const tags = Array.from(state.editorSelectedTags);
-  // 選ばれていない場合は空文字（なし）として保存
   const mood = document.querySelector('#moodPicker button.selected')?.dataset.mood || '';
   const weather = document.querySelector('#weatherPicker button.selected')?.dataset.weather || '';
 
@@ -1789,7 +1767,7 @@ async function registerWebAuthnCredential() {
     const cred = await navigator.credentials.create({
       publicKey: {
         challenge,
-        rp: { name: 'MyDiarySync ver09' },
+        rp: { name: 'MyDiarySync ver10' },
         user: {
           id: new TextEncoder().encode(storage.getCurrentUserId()),
           name: storage.userProfile?.email || 'user@mydiarysync',
