@@ -1,7 +1,7 @@
 /**
- * MyDiarySync ver05 - storage-drive.js
+ * MyDiarySync ver06 - storage-drive.js (完全版)
  * IndexedDB ローカルキャッシュ / Google Identity Services 永続ログイン維持 /
- * 自動サイレントトークン更新 / Google Drive REST API (drive.file) 差分マージ同期
+ * 自動サイレントトークン更新 / Google Drive REST API (drive.file) 差分マージ ＋ 削除伝播同期
  */
 
 const DB_NAME = 'MyDiarySync_DB_v01';
@@ -346,7 +346,7 @@ export class StorageDriveManager {
   }
 
   // ========================================================================
-  // 5. 日記エントリの保存・同期（差分マージ方式）
+  // 5. 日記エントリの保存・同期（差分マージ ＋ 削除伝播対応）
   // ========================================================================
   async saveEntry(entry, pendingMediaFiles = [], config = {}) {
     const userId = this.getCurrentUserId();
@@ -408,27 +408,42 @@ export class StorageDriveManager {
     const rootId = await this.ensureFolderPath(rootName);
     const jsonFile = await this.findFileInFolder(rootId, 'diary_entries.json');
     let remoteMap = new Map();
+    let deletedSet = new Set();
 
     if (jsonFile) {
       try {
         const raw = await this.downloadFileText(jsonFile.id);
         const parsed = JSON.parse(raw);
         (parsed.entries || []).forEach((e) => remoteMap.set(e.id, e));
+        (parsed.deletedIds || []).forEach((id) => deletedSet.add(id));
       } catch (e) {
         console.warn('Remote JSON parse fallback:', e);
       }
     }
 
-    const entryForDrive = { ...record };
-    delete entryForDrive.storageKey;
-    delete entryForDrive.userId;
-    if (config.encryptBody && config.encryptPassphrase && entryForDrive.body) {
-      entryForDrive.body = await this.encryptText(entryForDrive.body, config.encryptPassphrase);
+    if (record.deleted) {
+      deletedSet.add(record.id);
+      remoteMap.delete(record.id);
+    } else {
+      deletedSet.delete(record.id);
+      const entryForDrive = { ...record };
+      delete entryForDrive.storageKey;
+      delete entryForDrive.userId;
+      if (config.encryptBody && config.encryptPassphrase && entryForDrive.body) {
+        entryForDrive.body = await this.encryptText(entryForDrive.body, config.encryptPassphrase);
+      }
+      remoteMap.set(entryForDrive.id, entryForDrive);
     }
-    remoteMap.set(entryForDrive.id, entryForDrive);
 
     const localEntries = await this.getAllLocalEntries(config, true);
     for (const le of localEntries) {
+      if (le.deleted) {
+        deletedSet.add(le.id);
+        remoteMap.delete(le.id);
+        continue;
+      }
+      if (deletedSet.has(le.id)) continue;
+
       const existingRemote = remoteMap.get(le.id);
       if (!existingRemote || le.updatedAt > existingRemote.updatedAt) {
         const copy = { ...le };
@@ -442,13 +457,18 @@ export class StorageDriveManager {
     }
 
     const mergedList = Array.from(remoteMap.values())
-      .filter((e) => !e.deleted)
+      .filter((e) => !e.deleted && !deletedSet.has(e.id))
       .sort((a, b) => new Date(b.dateTime) - new Date(a.dateTime));
 
     await this.uploadTextFile(
       rootName,
       'diary_entries.json',
-      JSON.stringify({ version: '05', updatedAt: Date.now(), entries: mergedList }, null, 2),
+      JSON.stringify({
+        version: '06',
+        updatedAt: Date.now(),
+        deletedIds: Array.from(deletedSet),
+        entries: mergedList
+      }, null, 2),
       'application/json'
     );
 
@@ -495,12 +515,20 @@ export class StorageDriveManager {
     const jsonFile = await this.findFileInFolder(rootId, 'diary_entries.json');
     const localRaw = await this.getAllLocalEntries(config, true);
     const mergedMap = new Map();
-    localRaw.forEach((e) => mergedMap.set(e.id, e));
+    const deletedSet = new Set();
+
+    localRaw.forEach((e) => {
+      if (e.deleted) deletedSet.add(e.id);
+      else mergedMap.set(e.id, e);
+    });
 
     if (jsonFile) {
       const text = await this.downloadFileText(jsonFile.id);
       const parsed = JSON.parse(text);
+      (parsed.deletedIds || []).forEach((id) => deletedSet.add(id));
+
       for (const remoteEntry of parsed.entries || []) {
+        if (deletedSet.has(remoteEntry.id)) continue;
         if (remoteEntry.body && remoteEntry.body.startsWith('ENC_V1:')) {
           remoteEntry.body = await this.decryptText(remoteEntry.body, config.encryptPassphrase);
         }
@@ -515,6 +543,12 @@ export class StorageDriveManager {
       }
     }
 
+    // Drive側で削除された記事をローカルDBからも確実に消去
+    for (const delId of deletedSet) {
+      mergedMap.delete(delId);
+      await this._idbDelete('entries', `${userId}::${delId}`);
+    }
+
     const finalEntries = Array.from(mergedMap.values()).filter((e) => !e.deleted);
     for (const entry of finalEntries) {
       await this._idbPut('entries', entry);
@@ -525,7 +559,12 @@ export class StorageDriveManager {
       await this.uploadTextFile(
         rootName,
         'diary_entries.json',
-        JSON.stringify({ version: '05', updatedAt: Date.now(), entries: cleanList }, null, 2),
+        JSON.stringify({
+          version: '06',
+          updatedAt: Date.now(),
+          deletedIds: Array.from(deletedSet),
+          entries: cleanList
+        }, null, 2),
         'application/json'
       );
     }
