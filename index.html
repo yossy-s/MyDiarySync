@@ -2,124 +2,110 @@
 <html lang="ja">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#1e293b" />
-  <title>MyDiarySync ver01</title>
-
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>MyDiarySync ver05 - プライベート日記＆思い出マップ</title>
+  <meta name="theme-color" content="#0f172a" />
   <link rel="manifest" href="./manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="./style.css" />
-
-  <!-- Google Identity Services & 外部軽量ライブラリ -->
   <script src="https://accounts.google.com/gsi/client" async defer></script>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
-  <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/full.umd.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/exifr/dist/full.umd.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
-  <!-- 生体認証 / PIN ロックオーバーレイ -->
+  <!-- アプリロック画面 -->
   <div id="lockScreen" class="lock-screen hidden">
     <div class="lock-card">
-      <div class="lock-icon">🔒</div>
-      <h2>MyDiarySync ver01</h2>
-      <p>プライバシー保護のためロックされています</p>
-      <button id="btnUnlockBio" class="btn-primary">生体認証 / パスキーで解除</button>
-      <div class="pin-fallback">
-        <input type="password" id="inputUnlockPin" placeholder="または設定PINを入力" inputmode="numeric" />
-        <button id="btnUnlockPin" class="btn-secondary">解除</button>
+      <h2>🔒 MyDiarySync</h2>
+      <p class="muted-text">プライバシー保護のためロックされています</p>
+      <div class="pin-row">
+        <input type="password" id="inputUnlockPin" maxlength="8" inputmode="numeric" class="form-input" placeholder="PIN入力" />
+        <button type="button" id="btnUnlockPin" class="btn btn-primary">解除</button>
       </div>
+      <button type="button" id="btnUnlockBio" class="btn btn-secondary btn-block">👆 生体認証で解除</button>
     </div>
   </div>
 
   <!-- ヘッダー -->
   <header class="app-header">
     <div class="header-left">
-      <span class="app-logo">📔</span>
-      <h1 class="app-title">MyDiarySync <small>ver01</small></h1>
-      <span id="syncStatusBadge" class="sync-badge offline" title="Google Drive同期状態">● 未ログイン</span>
+      <div class="app-logo">📔 <strong>MyDiarySync</strong> <small>ver05</small></div>
+      <span id="syncStatusBadge" class="sync-badge offline">● ローカル</span>
     </div>
     <div class="header-right">
-      <button id="btnSyncNow" class="icon-btn" title="今すぐDrive同期">🔄</button>
-      <button id="btnAiInsights" class="icon-btn" title="Gemini メンタル＆活動分析">✨</button>
-      <button id="btnOpenSettings" class="icon-btn" title="設定・インポート・認証">⚙️</button>
-      <button id="btnGoogleAuth" class="btn-auth">Googleログイン</button>
+      <button id="btnSyncNow" class="btn btn-icon" title="今すぐDrive同期">🔄</button>
+      <button id="btnAiInsights" class="btn btn-icon" title="AI振り返り分析">✨</button>
+      <button id="btnOpenSettings" class="btn btn-icon" title="設定・データ管理">⚙️</button>
+      <button id="btnGoogleAuth" class="btn btn-google">Googleログイン</button>
+      <button id="btnGoogleLogout" class="btn btn-xs btn-secondary hidden" title="ログアウト">ログアウト</button>
     </div>
   </header>
 
-  <!-- メインコンテナ（PC：3カラム / Android：タブ切替） -->
+  <!-- メイン3カラムレイアウト -->
   <main class="app-layout">
-    <!-- 左サイド（PC表示 / スマホはカレンダータブ） -->
-    <aside id="paneCalendar" class="pane pane-left active-mobile-hide">
-      <section class="card calendar-card">
-        <div class="cal-header">
-          <button id="btnPrevMonth" class="icon-btn-sm">◀</button>
+    <!-- 左カラム：カレンダー・ヒートマップ・ミニ地図 -->
+    <aside id="paneCalendar" class="sidebar-left">
+      <section class="card">
+        <div class="card-header">
+          <button id="btnPrevMonth" class="btn btn-icon-sm">◀</button>
           <h2 id="calMonthLabel">2026年12月</h2>
-          <button id="btnNextMonth" class="icon-btn-sm">▶</button>
+          <button id="btnNextMonth" class="btn btn-icon-sm">▶</button>
         </div>
-        <div class="cal-weekdays">
+        <div class="calendar-weekdays">
           <span>日</span><span>月</span><span>火</span><span>水</span><span>木</span><span>金</span><span>土</span>
         </div>
         <div id="calendarGrid" class="calendar-grid"></div>
       </section>
 
-      <!-- 年間投稿ヒートマップ -->
-      <section class="card heatmap-card">
-        <div class="section-title-row">
+      <section class="card">
+        <div class="card-header">
           <h3>📊 記録ヒートマップ</h3>
-          <span id="totalEntryCount" class="muted-text">0件</span>
+          <span id="totalEntryCount" class="muted-text">全 0 件</span>
         </div>
         <div id="heatmapGrid" class="heatmap-grid"></div>
       </section>
 
-      <!-- PC用 地図ミニプレビュー / 全画面切替 -->
-      <section class="card map-preview-card">
-        <div class="section-title-row">
+      <section class="card">
+        <div class="card-header">
           <h3>🗺️ 足跡・思い出マップ</h3>
-          <button id="btnExpandMap" class="btn-text">拡大表示</button>
+          <button id="btnExpandMap" class="btn btn-text">拡大表示</button>
         </div>
-        <div id="miniMapContainer" class="map-box-mini"></div>
+        <div id="miniMapContainer" class="mini-map"></div>
       </section>
     </aside>
 
-    <!-- 中央メイン（タイムライン ＆ ◯年前の今日） -->
-    <section id="paneTimeline" class="pane pane-center">
-      <!-- ◯年前の今日（±3日）カルーセル -->
-      <div id="onThisDaySection" class="on-this-day-box hidden">
-        <div class="section-title-row">
-          <h3>🕰️ ◯年前の今日（前後3日を含む）</h3>
-          <button id="btnAiMemoryLetter" class="btn-chip-ai">✨ AI振り返りレター</button>
+    <!-- 中央カラム：◯年前の今日 ＆ タイムライン -->
+    <section id="paneTimeline" class="main-feed mobile-active">
+      <div id="onThisDaySection" class="on-this-day-banner hidden">
+        <div class="banner-title">
+          <span>🕰️ ◯年前の今日（前後3日の思い出）</span>
+          <button id="btnAiMemoryLetter" class="btn btn-xs btn-accent">✨ AI振り返りレター</button>
         </div>
-        <div id="onThisDayList" class="on-this-day-scroll"></div>
+        <div id="onThisDayList" class="on-this-day-list"></div>
       </div>
 
-      <!-- アクティブフィルタ表示バー -->
-      <div id="activeFilterBar" class="filter-bar hidden">
-        <span id="activeFilterText">フィルタ適用中</span>
-        <button id="btnClearFilter" class="btn-text">解除 ✕</button>
+      <div id="activeFilterBar" class="active-filter-bar hidden">
+        <span id="activeFilterText">絞り込み中</span>
+        <button id="btnClearFilter" class="btn btn-xs">解除 ✕</button>
       </div>
 
-      <!-- タイムライン一覧 -->
-      <div id="timelineList" class="timeline-list">
-        <div class="empty-state">
-          <p>右上の「Googleログイン」を押すと、Google Driveから日記データを同期します。</p>
-          <p class="muted-text">ログイン前でもローカル下書きとして新規作成が可能です。</p>
-        </div>
-      </div>
+      <div id="timelineList" class="timeline-list"></div>
     </section>
 
-    <!-- 右サイド（PC表示 / スマホは検索・タグタブ） -->
-    <aside id="paneSearch" class="pane pane-right active-mobile-hide">
-      <section class="card search-card">
+    <!-- 右カラム：検索・タグ・メディアギャラリー -->
+    <aside id="paneSearch" class="sidebar-right">
+      <section class="card">
         <h3>🔍 検索・絞り込み</h3>
-        <input type="search" id="inputSearchKeyword" class="form-input" placeholder="キーワード全文検索..." />
+        <input type="search" id="inputSearchKeyword" class="form-input" placeholder="キーワード全文検索..." style="margin-top:8px;" />
         <div class="filter-row">
           <select id="selectMoodFilter" class="form-select">
             <option value="">すべての気分</option>
             <option value="😄">😄 最高</option>
             <option value="🙂">🙂 良い</option>
             <option value="😐">😐 普通</option>
-            <option value="😞">😞 疲れ・低調</option>
-            <option value="😫">😫 大変</option>
+            <option value="😞">😞 疲れ</option>
+            <option value="😫">😫 不調</option>
           </select>
           <select id="selectMediaFilter" class="form-select">
             <option value="">メディア指定なし</option>
@@ -130,68 +116,64 @@
         </div>
       </section>
 
-      <section class="card tags-card">
+      <section class="card">
         <h3>🏷️ タグ・ラベル一覧</h3>
-        <div id="tagCloud" class="tag-cloud"></div>
+        <div id="tagCloud" class="tag-cloud" style="margin-top:8px;"></div>
       </section>
 
-      <section class="card gallery-shortcut-card">
+      <section class="card">
         <h3>🖼️ メディアギャラリー</h3>
-        <p class="muted-text">写真・動画だけをアルバム形式で振り返ります。</p>
-        <button id="btnOpenGalleryMode" class="btn-secondary full-width">アルバム一覧を開く</button>
+        <p class="muted-text" style="margin:6px 0 10px;">写真・動画だけをアルバム形式で振り返ります。</p>
+        <button id="btnOpenGalleryMode" class="btn btn-secondary btn-block">アルバム一覧を開く</button>
       </section>
     </aside>
 
-    <!-- 全画面地図ビュー（スマホ「地図」タブ / PC「拡大表示」時） -->
-    <section id="paneMapFull" class="pane pane-map-full hidden">
+    <!-- フル地図ペイン（拡大時・モバイル地図タブ時） -->
+    <section id="paneMapFull" class="map-full-pane hidden">
       <div class="map-toolbar">
-        <input type="text" id="inputMapPlaceSearch" class="form-input" placeholder="地名・駅名で地図を移動（例：十三駅, 天下茶屋）" />
-        <button id="btnMapPlaceSearch" class="btn-secondary">検索</button>
-        <label class="checkbox-label">
-          <input type="checkbox" id="chkDrawRouteLines" checked /> 日の移動ルート線を表示
+        <input type="text" id="inputMapPlaceSearch" class="form-input" placeholder="場所名で地図を移動（例：大阪城、十三駅）" />
+        <button id="btnMapPlaceSearch" class="btn btn-primary btn-sm">検索</button>
+        <label class="checkbox-label" style="font-size:0.84rem; display:flex; align-items:center; gap:6px;">
+          <input type="checkbox" id="chkDrawRouteLines" checked /> 1日の移動ルート線で結ぶ
         </label>
       </div>
-      <div id="fullMapContainer" class="map-box-full"></div>
+      <div id="fullMapContainer" class="full-map"></div>
     </section>
   </main>
 
   <!-- 新規作成フローティングボタン -->
-  <button id="fabNewEntry" class="fab-btn" title="新しい日記を書く">＋</button>
+  <button id="fabNewEntry" class="fab-new" title="新しい日記を書く">＋</button>
 
-  <!-- Android / モバイル用ボトムナビゲーション -->
+  <!-- モバイル下部ナビゲーション -->
   <nav class="mobile-bottom-nav">
-    <button class="nav-item active" data-target="timeline">
-      <span>📝</span><small>タイムライン</small>
-    </button>
-    <button class="nav-item" data-target="calendar">
-      <span>📅</span><small>カレンダー</small>
-    </button>
-    <button class="nav-item" data-target="map">
-      <span>🗺️</span><small>地図</small>
-    </button>
-    <button class="nav-item" data-target="search">
-      <span>🔍</span><small>検索・タグ</small>
-    </button>
+    <button class="nav-item active" data-target="timeline">📖<span>タイムライン</span></button>
+    <button class="nav-item" data-target="calendar">📅<span>カレンダー</span></button>
+    <button class="nav-item" data-target="map">🗺️<span>地図</span></button>
+    <button class="nav-item" data-target="search">🔍<span>検索・タグ</span></button>
   </nav>
 
-  <!-- ==================== モーダル1：日記作成・編集エディタ ==================== -->
+  <!-- 日記作成・編集モーダル -->
   <div id="editorModal" class="modal hidden">
-    <div class="modal-content modal-lg">
+    <div class="modal-backdrop" data-close="editorModal"></div>
+    <div class="modal-dialog modal-lg">
       <div class="modal-header">
-        <h2 id="editorModalTitle">新しい日記</h2>
-        <button class="icon-btn" data-close="editorModal">✕</button>
+        <h3 id="editorModalTitle">新しい日記</h3>
+        <div class="modal-header-actions">
+          <button type="button" id="btnDeleteEntry" class="btn btn-danger btn-sm hidden">削除</button>
+          <button type="button" class="btn btn-icon-sm" data-close="editorModal">✕</button>
+        </div>
       </div>
       <div class="modal-body">
         <div class="editor-meta-row">
           <input type="datetime-local" id="entryDateTime" class="form-input" />
-          <div class="mood-picker" id="moodPicker">
-            <button type="button" data-mood="😄" title="最高">😄</button>
-            <button type="button" data-mood="🙂" class="selected" title="良い">🙂</button>
-            <button type="button" data-mood="😐" title="普通">😐</button>
-            <button type="button" data-mood="😞" title="低調">😞</button>
-            <button type="button" data-mood="😫" title="大変">😫</button>
+          <div id="moodPicker" class="picker-group">
+            <button type="button" data-mood="😄">😄</button>
+            <button type="button" data-mood="🙂" class="selected">🙂</button>
+            <button type="button" data-mood="😐">😐</button>
+            <button type="button" data-mood="😞">😞</button>
+            <button type="button" data-mood="😫">😫</button>
           </div>
-          <div class="weather-picker" id="weatherPicker">
+          <div id="weatherPicker" class="picker-group">
             <button type="button" data-weather="☀️" class="selected">☀️</button>
             <button type="button" data-weather="⛅">⛅</button>
             <button type="button" data-weather="☁️">☁️</button>
@@ -200,178 +182,175 @@
           </div>
         </div>
 
-        <input type="text" id="entryTitle" class="form-input title-input" placeholder="タイトル（AI自動生成も可能）" />
+        <input type="text" id="entryTitle" class="form-input" placeholder="タイトル（空欄でも保存できます）" />
 
-        <!-- 定型テンプレート & AI整形バー -->
         <div class="editor-toolbar">
-          <button type="button" id="btnInsertTemplate" class="btn-chip">📋 テンプレート挿入</button>
-          <button type="button" id="btnAiFormatDiary" class="btn-chip-ai">✨ Geminiで音声メモ整形＆タグ提案</button>
+          <button type="button" id="btnInsertTemplate" class="btn btn-xs">📋 テンプレート挿入</button>
+          <button type="button" id="btnAiFormatDiary" class="btn btn-xs btn-accent">✨ AIで文章整形＆タグ提案</button>
+          <label class="btn btn-xs btn-secondary">
+            📎 写真・動画ファイル選択
+            <input type="file" id="entryMediaFiles" accept="image/*,video/*" multiple hidden />
+          </label>
+          <button type="button" id="btnToggleEditorMap" class="btn btn-xs">📍 地図ピン追加</button>
         </div>
 
-        <textarea id="entryBody" class="form-textarea" rows="8" placeholder="今日の出来事・音声入力メモを自由に記入...（[[2025-11-03]] で過去日記リンク）"></textarea>
-
-        <!-- タグ入力 -->
-        <div class="tag-input-box">
-          <input type="text" id="entryTagsInput" class="form-input" placeholder="タグをスペースまたはカンマ区切りで入力（例：家族 バドミントン 旅行）" />
-        </div>
-
-        <!-- メディア添付＆写真EXIF GPS抽出エリア -->
-        <div class="media-upload-box">
-          <div class="media-upload-header">
-            <label class="btn-secondary file-btn">
-              📷 写真・動画を選択（複数可）
-              <input type="file" id="entryMediaFiles" accept="image/*,video/*" multiple hidden />
-            </label>
-            <span class="hint-text">※Androidで写真のGPSを残す場合は「ファイル（マイファイル）」経由で選択してください</span>
-          </div>
-          <div id="editorMediaPreview" class="media-preview-grid"></div>
-        </div>
-
-        <!-- マルチスポット位置情報（写真EXIF自動抽出 ＋ 手動ピン調整） -->
-        <div class="geo-box">
-          <div class="section-title-row">
-            <h4>📍 位置情報（写真EXIFから自動抽出 / 地図クリックで追加・調整）</h4>
-            <button type="button" id="btnToggleEditorMap" class="btn-text">地図でピンを指定</button>
-          </div>
-          <div id="extractedSpotsList" class="spots-list">
-            <span class="muted-text">位置情報なし（GPS付き写真を添付すると自動登録されます）</span>
-          </div>
-          <div id="editorMapWrapper" class="hidden">
-            <div class="map-search-inline">
-              <input type="text" id="editorMapSearchInput" class="form-input" placeholder="場所名で検索してピンを追加..." />
-              <button type="button" id="btnEditorMapSearch" class="btn-secondary">検索</button>
+        <!-- その日に撮影した写真・動画候補ピッカー -->
+        <div class="day-candidates-box">
+          <div class="day-candidates-header">
+            <span id="dayCandidatesTitle">📷 この日に撮影した写真・動画候補</span>
+            <div class="day-candidates-actions">
+              <button type="button" id="btnConnectPhotoFolderQuick" class="btn btn-xs btn-secondary">📂 フォルダ連携</button>
+              <button type="button" id="btnRefreshDayCandidates" class="btn btn-xs">🔄 再スキャン</button>
             </div>
-            <div id="editorMapContainer" class="map-box-editor"></div>
           </div>
+          <div id="dayCandidatesGrid" class="day-candidates-grid"></div>
         </div>
+
+        <textarea id="entryBody" class="form-textarea" rows="9" placeholder="今日の出来事を自由に書いてください。上の写真候補や添付サムネイルから「＋本文に挿入」を押すと、文章と写真をブログのように交互配置できます。"></textarea>
+
+        <!-- 添付済みメディア一覧（本文への挿入・削除） -->
+        <div id="editorMediaPreview" class="media-preview-grid"></div>
+
+        <!-- スポット・地図設定 -->
+        <div id="extractedSpotsList" class="spots-chip-list"></div>
+        <div id="editorMapWrapper" class="hidden">
+          <div class="btn-row">
+            <input type="text" id="editorMapSearchInput" class="form-input" placeholder="場所を検索してピン追加" />
+            <button type="button" id="btnEditorMapSearch" class="btn btn-primary btn-sm">検索追加</button>
+          </div>
+          <div id="editorMapContainer" class="editor-map"></div>
+        </div>
+
+        <input type="text" id="entryTagsInput" class="form-input" placeholder="タグ（スペース区切り 例: 日常 家族 バドミントン）" />
       </div>
       <div class="modal-footer">
-        <button type="button" id="btnDeleteEntry" class="btn-danger hidden">削除</button>
-        <div class="spacer"></div>
-        <button type="button" class="btn-secondary" data-close="editorModal">キャンセル</button>
-        <button type="button" id="btnSaveEntry" class="btn-primary">保存してDrive同期</button>
+        <button type="button" class="btn btn-secondary" data-close="editorModal">キャンセル</button>
+        <button type="button" id="btnSaveEntry" class="btn btn-primary">💾 保存して同期</button>
       </div>
     </div>
   </div>
 
-  <!-- ==================== モーダル2：記事詳細・メディアビューア ==================== -->
+  <!-- 日記詳細モーダル（ブログ風交互表示） -->
   <div id="detailModal" class="modal hidden">
-    <div class="modal-content modal-lg">
+    <div class="modal-backdrop" data-close="detailModal"></div>
+    <div class="modal-dialog modal-lg">
       <div class="modal-header">
-        <div id="detailDateBadge" class="date-badge">2026-12-01</div>
-        <div class="header-actions">
-          <button id="btnShareEntryNative" class="icon-btn" title="他のアプリへ共有（みてね等）">📤</button>
-          <button id="btnEditEntry" class="icon-btn" title="編集">✏️</button>
-          <button class="icon-btn" data-close="detailModal">✕</button>
+        <span id="detailDateBadge" class="muted-text"></span>
+        <div class="modal-header-actions">
+          <button type="button" id="btnShareEntryNative" class="btn btn-xs">📤 共有</button>
+          <button type="button" id="btnEditEntry" class="btn btn-primary btn-sm">✏️ 編集</button>
+          <button type="button" class="btn btn-icon-sm" data-close="detailModal">✕</button>
         </div>
       </div>
       <div id="detailModalBody" class="modal-body"></div>
     </div>
   </div>
 
-  <!-- ==================== モーダル3：Gemini AI分析＆振り返りレター ==================== -->
+  <!-- AI振り返り・分析モーダル -->
   <div id="aiModal" class="modal hidden">
-    <div class="modal-content">
+    <div class="modal-backdrop" data-close="aiModal"></div>
+    <div class="modal-dialog">
       <div class="modal-header">
-        <h2 id="aiModalTitle">✨ Gemini パーソナルジャーナル分析</h2>
-        <button class="icon-btn" data-close="aiModal">✕</button>
+        <h3>✨ Gemini AI 振り返り・トレンド分析</h3>
+        <button type="button" class="btn btn-icon-sm" data-close="aiModal">✕</button>
       </div>
       <div class="modal-body">
-        <div class="ai-tabs">
-          <button id="btnRunWeeklyAnalysis" class="btn-primary">直近30日の気分・活動傾向を分析</button>
-          <button id="btnRunOnThisDayLetter" class="btn-secondary">「◯年前の今日」振り返りレター生成</button>
+        <div class="ai-action-buttons">
+          <button type="button" id="btnRunWeeklyAnalysis" class="btn btn-primary btn-sm">📊 直近30日の気分・行動トレンド分析</button>
+          <button type="button" id="btnRunOnThisDayLetter" class="btn btn-accent btn-sm">🕰️ 「◯年前の今日」振り返りレター</button>
         </div>
-        <div id="aiResultBox" class="ai-result-box">
-          上のボタンを押すと、日記データをもとにGeminiが分析レポートを作成します。
-        </div>
+        <div id="aiResultBox" class="ai-result-box">上のボタンを押すと、日記データを分析してレポートを生成します。</div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== モーダル4：設定・インポート・エクスポート ==================== -->
+  <!-- 設定・データ管理モーダル -->
   <div id="settingsModal" class="modal hidden">
-    <div class="modal-content modal-lg">
+    <div class="modal-backdrop" data-close="settingsModal"></div>
+    <div class="modal-dialog modal-lg">
       <div class="modal-header">
-        <h2>⚙️ 設定・データ管理</h2>
-        <button class="icon-btn" data-close="settingsModal">✕</button>
+        <h3>⚙️ 設定・データ管理</h3>
+        <button type="button" class="btn btn-icon-sm" data-close="settingsModal">✕</button>
       </div>
-      <div class="modal-body settings-body">
-        <section class="settings-section">
-          <h3>1. Google Drive 連携設定（必須）</h3>
-          <label>Google OAuth クライアントID</label>
-          <input type="text" id="cfgGoogleClientId" class="form-input" placeholder="xxxx.apps.googleusercontent.com" />
-          <label>Drive保存先フォルダ名</label>
-          <input type="text" id="cfgDriveFolderName" class="form-input" value="MyDiarySync_Data" />
-          <label class="checkbox-label">
-            <input type="checkbox" id="cfgReadableMarkdown" checked />
-            Google Drive上に人間が直接読める月別Markdown（readable_archive/）も自動保存する
+      <div class="modal-body">
+        <div class="setting-group">
+          <h4>1. Google Drive 連携設定（必須）</h4>
+          <label>Google OAuth クライアントID
+            <input type="text" id="cfgGoogleClientId" class="form-input" placeholder="xxxx.apps.googleusercontent.com" />
           </label>
-        </section>
-
-        <section class="settings-section">
-          <h3>2. Gemini AI 設定（任意・音声整形＆分析用）</h3>
-          <label>Gemini API キー（ブラウザ内のみに保存）</label>
-          <input type="password" id="cfgGeminiApiKey" class="form-input" placeholder="AIzaSy..." />
-          <label>使用モデル</label>
-          <select id="cfgGeminiModel" class="form-select">
-            <option value="gemini-2.5-flash">gemini-2.5-flash（高速・推奨）</option>
-            <option value="gemini-2.5-pro">gemini-2.5-pro（高精度分析）</option>
-          </select>
-        </section>
-
-        <section class="settings-section">
-          <h3>3. プライバシー・暗号化＆ロック設定</h3>
-          <label class="checkbox-label">
-            <input type="checkbox" id="cfgEncryptBody" />
-            本文をAES-256でクライアント暗号化してDriveへ保存する（※ONにするとDrive上の生JSONでは読めなくなります）
+          <label>Google Drive 保存フォルダ名
+            <input type="text" id="cfgDriveFolderName" class="form-input" value="MyDiarySync_Data" />
           </label>
-          <input type="password" id="cfgEncryptPassphrase" class="form-input" placeholder="暗号化パスフレーズ（ON時必須）" />
-          <div class="row-gap">
-            <input type="password" id="cfgAppPin" class="form-input" placeholder="起動時ロックPIN（任意・数字4〜8桁）" inputmode="numeric" />
-            <button type="button" id="btnRegisterWebAuthn" class="btn-secondary">生体認証（指紋/顔）を登録</button>
-          </div>
-        </section>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgReadableMarkdown" checked /> Driveに閲覧用Markdownファイルも同時保存する
+          </label>
+        </div>
 
-        <section class="settings-section">
-          <h3>4. データ移行・一括インポート／エクスポート</h3>
-          <div class="import-grid">
-            <div class="import-card">
-              <h4>📥 みてね一括DL / 写真・動画まとめて取り込み</h4>
-              <p class="muted-text">複数の写真・動画を選択すると、EXIF撮影日ごとに自動で日記エントリと地図ピンを一括作成します。</p>
-              <label class="btn-secondary file-btn">
-                写真・動画を一括選択して日記化
-                <input type="file" id="inputBulkMediaImport" accept="image/*,video/*" multiple hidden />
-              </label>
-            </div>
-            <div class="import-card">
-              <h4>📥 Diarium データインポート</h4>
-              <p class="muted-text">Diariumから書き出した JSON / CSV ファイルを読み込みます。</p>
-              <label class="btn-secondary file-btn">
-                Diarium (JSON / CSV) を選択
-                <input type="file" id="inputDiariumImport" accept=".json,.csv" hidden />
-              </label>
-            </div>
-            <div class="import-card">
-              <h4>📤 バックアップ一括エクスポート</h4>
-              <p class="muted-text">全日記データをJSONまたはMarkdown形式でダウンロードします。</p>
-              <div class="row-gap">
-                <button type="button" id="btnExportJson" class="btn-secondary">JSON書き出し</button>
-                <button type="button" id="btnExportMarkdown" class="btn-secondary">Markdown書き出し</button>
-              </div>
-            </div>
+        <div class="setting-group">
+          <h4>2. 写真・動画フォルダ連携（その日の撮影候補を自動表示）</h4>
+          <p class="muted-text">PCやスマホの写真フォルダ（Pictures 等）を1回連携すると、日記作成時にその日の撮影候補が自動で並びます。</p>
+          <div class="btn-row">
+            <button type="button" id="btnSelectPhotoFolder" class="btn btn-primary btn-sm">📂 写真フォルダを選択して連携</button>
+            <span id="photoFolderStatus" class="muted-text">未連携</span>
           </div>
-        </section>
+        </div>
+
+        <div class="setting-group">
+          <h4>3. ブログ形式HTML出力（文章＋写真埋め込み）</h4>
+          <p class="muted-text">指定した年月（または全期間）の日記を、高画質写真を埋め込んだ1つのHTMLファイルとして出力します。ブラウザで開いてそのまま閲覧・PDF印刷できます。</p>
+          <div class="btn-row">
+            <input type="month" id="exportBlogMonth" class="form-input" style="max-width: 180px;" title="空欄なら全期間" />
+            <button type="button" id="btnExportBlogHtml" class="btn btn-primary btn-sm">📰 ブログ形式HTMLで書き出し</button>
+          </div>
+          <div class="btn-row" style="margin-top: 8px;">
+            <button type="button" id="btnExportJson" class="btn btn-xs">JSONバックアップ</button>
+            <button type="button" id="btnExportMarkdown" class="btn btn-xs">Markdown出力</button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <h4>4. Gemini AI 設定（任意）</h4>
+          <label>Gemini API キー
+            <input type="password" id="cfgGeminiApiKey" class="form-input" placeholder="AIzaSy..." />
+          </label>
+          <label>使用モデル
+            <select id="cfgGeminiModel" class="form-select">
+              <option value="gemini-2.5-flash">gemini-2.5-flash（高速・推奨）</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro（高精度分析）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="setting-group">
+          <h4>5. セキュリティ・ロック設定</h4>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgEncryptBody" /> 日記本文をAES-GCMで暗号化してDriveに保存する
+          </label>
+          <label>暗号化パスフレーズ
+            <input type="password" id="cfgEncryptPassphrase" class="form-input" placeholder="暗号化ON時は必須" />
+          </label>
+          <label>アプリ起動ロックPIN（4〜8桁数字・空欄で無効）
+            <input type="password" id="cfgAppPin" maxlength="8" inputmode="numeric" class="form-input" placeholder="例: 1234" />
+          </label>
+          <button type="button" id="btnRegisterWebAuthn" class="btn btn-secondary btn-sm">👆 この端末の生体認証を登録</button>
+        </div>
+
+        <div class="setting-group">
+          <h4>6. Diarium データ移行（過去データ一括インポート）</h4>
+          <label class="btn btn-secondary btn-sm">
+            📥 Diarium (JSON / CSV) を選択
+            <input type="file" id="inputDiariumImport" accept=".json,.csv" hidden />
+          </label>
+        </div>
       </div>
       <div class="modal-footer">
-        <button type="button" id="btnSaveSettings" class="btn-primary">設定を保存</button>
+        <button type="button" class="btn btn-secondary" data-close="settingsModal">閉じる</button>
+        <button type="button" id="btnSaveSettings" class="btn btn-primary">設定を保存</button>
       </div>
     </div>
   </div>
 
-  <!-- トースト通知 -->
   <div id="toastContainer" class="toast-container"></div>
-
-  <!-- アプリケーションスクリプト（ES Modules） -->
   <script type="module" src="./app.js"></script>
 </body>
 </html>
