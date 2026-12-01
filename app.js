@@ -1098,53 +1098,115 @@ async function runOnThisDayLetter() {
 // ==========================================================================
 // 9. みてね一括メディア取り込み / Diarium(ver03クリーンインポート) / エクスポート
 // ==========================================================================
+/**
+ * MyDiarySync ver04 - 写真・動画一括取り込み（同日の既存日記への自動合体 ＆ 高速一括Drive同期）
+ */
 async function handleBulkMediaImport(e) {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
-  showToast(`${files.length}件のメディアを撮影日ごとに自動仕分け中...`);
+  showToast(`${files.length}件のメディアを撮影日ごとに解析中...`);
 
-  const groupedByDate = new Map(); // 'YYYY-MM-DD' -> [{ meta, uploadBundle }]
-  for (const file of files) {
-    const processed = await processSelectedMediaFile(file);
-    const dayKey = processed.meta.capturedAt.slice(0, 10);
-    if (!groupedByDate.has(dayKey)) groupedByDate.set(dayKey, []);
-    groupedByDate.get(dayKey).push(processed);
+  try {
+    const userId = storage.getCurrentUserId();
+    const rootName = state.config.driveFolderName || 'MyDiarySync_Data';
+    const groupedByDate = new Map(); // 'YYYY-MM-DD' -> [{ meta, uploadBundle }]
+
+    for (const file of files) {
+      const processed = await processSelectedMediaFile(file);
+      const dayKey = processed.meta.capturedAt.slice(0, 10);
+      if (!groupedByDate.has(dayKey)) groupedByDate.set(dayKey, []);
+      groupedByDate.get(dayKey).push(processed);
+    }
+
+    let mergedDays = 0;
+    let createdDays = 0;
+
+    for (const [dayKey, items] of groupedByDate.entries()) {
+      const yyyy = dayKey.slice(0, 4);
+      const mm = dayKey.slice(5, 7);
+      const mediaFolder = `${rootName}/media/${yyyy}/${mm}`;
+
+      // 1. オンライン時はDriveの media/YYYY/MM へアップロードしてdriveFileIdを確定
+      for (const item of items) {
+        if (storage.isLoggedIn() && navigator.onLine) {
+          if (item.uploadBundle.originalBlob) {
+            const upOrig = await storage.uploadMediaBlob(mediaFolder, item.uploadBundle.fileName, item.uploadBundle.originalBlob);
+            item.meta.driveFileId = upOrig.id;
+          }
+          if (item.uploadBundle.thumbBlob) {
+            const upThumb = await storage.uploadMediaBlob(mediaFolder, `thumb_${item.uploadBundle.fileName}.jpg`, item.uploadBundle.thumbBlob);
+            item.meta.driveThumbId = upThumb.id;
+          }
+        }
+      }
+
+      const cleanNewMedia = items.map(({ meta: { previewUrl, isNew, ...rest } }) => rest);
+      const newSpots = items
+        .filter((x) => x.meta.gps)
+        .map((x) => ({
+          id: `spot_${x.meta.mediaId}`,
+          lat: x.meta.gps.lat,
+          lng: x.meta.gps.lng,
+          label: `撮影地点 (${dayKey})`,
+          mediaId: x.meta.mediaId
+        }));
+
+      // 2. 同じ日付（YYYY-MM-DD）の既存日記があるか検索し、あればそこへ合体
+      const existingEntry = state.entries.find((ent) => ent.dateTime.startsWith(dayKey));
+      let targetRecord;
+
+      if (existingEntry) {
+        targetRecord = {
+          ...existingEntry,
+          media: [...(existingEntry.media || []), ...cleanNewMedia],
+          spots: [...(existingEntry.spots || []), ...newSpots],
+          updatedAt: Date.now()
+        };
+        mergedDays++;
+      } else {
+        targetRecord = {
+          id: `import_media_${dayKey}_${Date.now()}_${createdDays}`,
+          dateTime: `${dayKey}T12:00`,
+          title: `${dayKey} のアルバム記録`,
+          body: `写真・動画 ${items.length}件を取り込みました。`,
+          tags: ['アルバム取込'],
+          mood: '🙂',
+          weather: '☀️',
+          media: cleanNewMedia,
+          spots: newSpots,
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+        createdDays++;
+      }
+
+      await storage._idbPut('entries', {
+        ...targetRecord,
+        userId,
+        storageKey: `${userId}::${targetRecord.id}`
+      });
+    }
+
+    // 3. ローカル一覧を更新し、最後に1回だけまとめてdiary_entries.jsonへ反映
+    state.entries = await storage.getAllLocalEntries(state.config);
+    refreshAllViews();
+
+    if (storage.isLoggedIn() && navigator.onLine) {
+      await storage.uploadTextFile(
+        rootName,
+        'diary_entries.json',
+        JSON.stringify({ version: '04', updatedAt: Date.now(), entries: state.entries }, null, 2),
+        'application/json'
+      );
+      updateSyncBadge();
+    }
+
+    showToast(`完了：既存日記 ${mergedDays}日分に合体・新規 ${createdDays}日分を作成しました！`);
+  } catch (err) {
+    console.error(err);
+    showToast(`メディア取込エラー: ${err.message}`, 'danger');
   }
-
-  let createdCount = 0;
-  for (const [dayKey, items] of groupedByDate.entries()) {
-    const spots = items
-      .filter((x) => x.meta.gps)
-      .map((x) => ({
-        id: `spot_${x.meta.mediaId}`,
-        lat: x.meta.gps.lat,
-        lng: x.meta.gps.lng,
-        label: `撮影地点 (${dayKey})`,
-        mediaId: x.meta.mediaId
-      }));
-
-    const entry = {
-      id: `import_media_${dayKey}_${Date.now()}_${createdCount}`,
-      dateTime: `${dayKey}T12:00`,
-      title: `${dayKey} のアルバム記録`,
-      body: `写真・動画 ${items.length}件を一括取り込みしました。`,
-      tags: ['アルバム取込'],
-      mood: '🙂',
-      weather: '☀️',
-      media: items.map(({ meta: { previewUrl, isNew, ...rest } }) => rest),
-      spots,
-      createdAt: Date.now(),
-      updatedAt: Date.now()
-    };
-
-    await storage.saveEntry(entry, items.map((x) => x.uploadBundle), state.config);
-    createdCount++;
-  }
-
   e.target.value = '';
-  state.entries = await storage.getAllLocalEntries(state.config);
-  refreshAllViews();
-  showToast(`${createdCount}日分の日記として一括取り込みが完了しました！`);
 }
 
 async function handleDiariumImport(e) {
