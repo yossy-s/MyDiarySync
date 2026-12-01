@@ -1,0 +1,1454 @@
+/**
+ * MyDiarySync ver01 - app.js
+ * メインUIコントローラ / 写真EXIF限定マルチスポットGPS抽出 / サムネイル生成 /
+ * Leaflet足跡ルート地図 / 写真サムネイル付きカレンダー / ◯年前の今日(±3日) /
+ * みてね一括メディア＆Diariumインポート / WebAuthn生体認証ロック / Share Target受信
+ */
+
+import { StorageDriveManager } from './storage-drive.js';
+import { AiJournalService } from './ai-service.js';
+
+const storage = new StorageDriveManager();
+const aiService = new AiJournalService();
+
+// アプリ全体状態
+const state = {
+  entries: [],
+  filteredEntries: [],
+  config: loadConfig(),
+  calYear: new Date().getFullYear(),
+  calMonth: new Date().getMonth(), // 0-11
+  selectedDateFilter: null, // 'YYYY-MM-DD'
+  selectedTagFilter: null,
+  galleryMode: false,
+  editingEntryId: null,
+  editorMedia: [], // { mediaId, fileName, type, mimeType, driveFileId, driveThumbId, gps, capturedAt, previewUrl, isNew }
+  pendingUploadFiles: [], // { mediaId, fileName, originalBlob, thumbBlob }
+  editorSpots: [], // { id, lat, lng, label, mediaId }
+  miniMap: null,
+  fullMap: null,
+  editorMap: null,
+  miniMapLayer: null,
+  fullMapLayer: null,
+  editorMapLayer: null,
+  activeDetailEntry: null
+};
+
+// ==========================================================================
+// 1. 初期化・Service Worker登録・ロック画面制御
+// ==========================================================================
+document.addEventListener('DOMContentLoaded', async () => {
+  registerServiceWorker();
+  await storage.init();
+  populateSettingsForm();
+  bindAllEvents();
+  initMaps();
+
+  // ロック画面チェック
+  if (state.config.appPin || state.config.webAuthnCredId) {
+    document.getElementById('lockScreen').classList.remove('hidden');
+  }
+
+  // ローカルキャッシュから即座に初期描画
+  state.entries = await storage.getAllLocalEntries(state.config);
+  refreshAllViews();
+  updateSyncBadge();
+
+  // Android Share Target（他アプリからの共有）経由で開かれたか確認
+  await checkIncomingShareTarget();
+
+  // クライアントID設定済みならサイレント認証試行
+  if (state.config.googleClientId) {
+    setTimeout(() => {
+      storage.authenticate(state.config.googleClientId, false)
+        .then(() => onAuthSuccess())
+        .catch(() => {/* 未ログイン時は手動ログイン待ち */});
+    }, 800);
+  }
+});
+
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch((err) => {
+      console.warn('SW registration failed:', err);
+    });
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data?.type === 'TRIGGER_DRIVE_SYNC') {
+        handleManualSync();
+      }
+    });
+  }
+}
+
+function loadConfig() {
+  try {
+    const raw = localStorage.getItem('mydiarysync_config_v01');
+    return raw ? JSON.parse(raw) : {
+      googleClientId: '',
+      driveFolderName: 'MyDiarySync_Data',
+      readableMarkdown: true,
+      geminiApiKey: '',
+      geminiModel: 'gemini-2.5-flash',
+      encryptBody: false,
+      encryptPassphrase: '',
+      appPin: '',
+      webAuthnCredId: ''
+    };
+  } catch {
+    return {};
+  }
+}
+
+function saveConfigToLocal(cfg) {
+  state.config = { ...state.config, ...cfg };
+  localStorage.setItem('mydiarysync_config_v01', JSON.stringify(state.config));
+}
+
+// ==========================================================================
+// 2. イベントバインディング一式
+// ==========================================================================
+function bindAllEvents() {
+  // ロック解除
+  document.getElementById('btnUnlockPin').addEventListener('click', () => {
+    const input = document.getElementById('inputUnlockPin').value;
+    if (input && input === state.config.appPin) {
+      document.getElementById('lockScreen').classList.add('hidden');
+      document.getElementById('inputUnlockPin').value = '';
+    } else {
+      showToast('PINが一致しません', 'danger');
+    }
+  });
+  document.getElementById('btnUnlockBio').addEventListener('click', unlockWithWebAuthn);
+
+  // ヘッダー操作
+  document.getElementById('btnGoogleAuth').addEventListener('click', async () => {
+    try {
+      await storage.authenticate(state.config.googleClientId, true);
+      await onAuthSuccess();
+    } catch (err) {
+      showToast(err.message, 'danger');
+      openModal('settingsModal');
+    }
+  });
+  document.getElementById('btnSyncNow').addEventListener('click', handleManualSync);
+  document.getElementById('btnOpenSettings').addEventListener('click', () => openModal('settingsModal'));
+  document.getElementById('btnAiInsights').addEventListener('click', () => openModal('aiModal'));
+
+  // モーダル閉じる共通
+  document.querySelectorAll('[data-close]').forEach((btn) => {
+    btn.addEventListener('click', () => closeModal(btn.dataset.close));
+  });
+
+  // カレンダー月移動
+  document.getElementById('btnPrevMonth').addEventListener('click', () => {
+    state.calMonth--;
+    if (state.calMonth < 0) { state.calMonth = 11; state.calYear--; }
+    renderCalendar();
+  });
+  document.getElementById('btnNextMonth').addEventListener('click', () => {
+    state.calMonth++;
+    if (state.calMonth > 11) { state.calMonth = 0; state.calYear++; }
+    renderCalendar();
+  });
+
+  // 地図拡大・検索・ルート切替
+  document.getElementById('btnExpandMap').addEventListener('click', () => switchMobileTab('map', true));
+  document.getElementById('btnMapPlaceSearch').addEventListener('click', () => {
+    const q = document.getElementById('inputMapPlaceSearch').value;
+    searchPlaceAndPan(q, state.fullMap);
+  });
+  document.getElementById('chkDrawRouteLines').addEventListener('change', () => renderAllMaps());
+
+  // 検索・フィルタ
+  document.getElementById('inputSearchKeyword').addEventListener('input', refreshTimeline);
+  document.getElementById('selectMoodFilter').addEventListener('change', refreshTimeline);
+  document.getElementById('selectMediaFilter').addEventListener('change', refreshTimeline);
+  document.getElementById('btnClearFilter').addEventListener('click', () => {
+    state.selectedDateFilter = null;
+    state.selectedTagFilter = null;
+    state.galleryMode = false;
+    document.getElementById('inputSearchKeyword').value = '';
+    document.getElementById('selectMoodFilter').value = '';
+    document.getElementById('selectMediaFilter').value = '';
+    refreshTimeline();
+    renderCalendar();
+    renderTagCloud();
+  });
+  document.getElementById('btnOpenGalleryMode').addEventListener('click', () => {
+    state.galleryMode = !state.galleryMode;
+    refreshTimeline();
+    if (window.innerWidth <= 1024) switchMobileTab('timeline');
+  });
+
+  // モバイルボトムナビゲーション
+  document.querySelectorAll('.mobile-bottom-nav .nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => switchMobileTab(btn.dataset.target));
+  });
+
+  // 新規作成・エディタ内操作
+  document.getElementById('fabNewEntry').addEventListener('click', () => openEditorForNew());
+  document.querySelectorAll('#moodPicker button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#moodPicker button').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+    });
+  });
+  document.querySelectorAll('#weatherPicker button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#weatherPicker button').forEach((b) => b.classList.remove('selected'));
+      btn.classList.add('selected');
+    });
+  });
+
+  document.getElementById('btnInsertTemplate').addEventListener('click', () => {
+    const bodyEl = document.getElementById('entryBody');
+    const tpl = `【今日の出来事】\n\n【体調・運動】\n\n【良かったこと・メモ】\n`;
+    bodyEl.value = bodyEl.value ? `${bodyEl.value}\n\n${tpl}` : tpl;
+  });
+
+  document.getElementById('btnAiFormatDiary').addEventListener('click', handleAiFormatInEditor);
+  document.getElementById('entryMediaFiles').addEventListener('change', handleEditorMediaSelected);
+  document.getElementById('btnToggleEditorMap').addEventListener('click', () => {
+    const wrap = document.getElementById('editorMapWrapper');
+    wrap.classList.toggle('hidden');
+    if (!wrap.classList.contains('hidden') && state.editorMap) {
+      setTimeout(() => state.editorMap.invalidateSize(), 150);
+    }
+  });
+  document.getElementById('btnEditorMapSearch').addEventListener('click', () => {
+    const q = document.getElementById('editorMapSearchInput').value;
+    searchPlaceAndPan(q, state.editorMap, true);
+  });
+
+  document.getElementById('btnSaveEntry').addEventListener('click', handleSaveEntry);
+  document.getElementById('btnDeleteEntry').addEventListener('click', handleDeleteEntry);
+
+  // 詳細モーダル内操作
+  document.getElementById('btnEditEntry').addEventListener('click', () => {
+    if (!state.activeDetailEntry) return;
+    closeModal('detailModal');
+    openEditorForEdit(state.activeDetailEntry);
+  });
+  document.getElementById('btnShareEntryNative').addEventListener('click', shareCurrentEntryNative);
+
+  // AI分析モーダル操作
+  document.getElementById('btnAiMemoryLetter').addEventListener('click', () => {
+    openModal('aiModal');
+    runOnThisDayLetter();
+  });
+  document.getElementById('btnRunWeeklyAnalysis').addEventListener('click', runWeeklyTrendAnalysis);
+  document.getElementById('btnRunOnThisDayLetter').addEventListener('click', runOnThisDayLetter);
+
+  // 設定保存・インポート・エクスポート
+  document.getElementById('btnSaveSettings').addEventListener('click', handleSaveSettings);
+  document.getElementById('btnRegisterWebAuthn').addEventListener('click', registerWebAuthnCredential);
+  document.getElementById('inputBulkMediaImport').addEventListener('change', handleBulkMediaImport);
+  document.getElementById('inputDiariumImport').addEventListener('change', handleDiariumImport);
+  document.getElementById('btnExportJson').addEventListener('click', exportAllAsJson);
+  document.getElementById('btnExportMarkdown').addEventListener('click', exportAllAsMarkdown);
+}
+
+// ==========================================================================
+// 3. Google Drive 認証＆同期ハンドラ
+// ==========================================================================
+async function onAuthSuccess() {
+  const authBtn = document.getElementById('btnGoogleAuth');
+  authBtn.textContent = storage.userProfile?.name || 'ログイン済み';
+  authBtn.classList.add('logged-in');
+  showToast(`Google Driveに接続しました（${storage.userProfile?.email}）`);
+  await handleManualSync();
+}
+
+async function handleManualSync() {
+  const badge = document.getElementById('syncStatusBadge');
+  badge.className = 'sync-badge syncing';
+  badge.textContent = '🔄 同期中...';
+  try {
+    state.entries = await storage.syncAllEntries(state.config);
+    refreshAllViews();
+    updateSyncBadge();
+    showToast('Google Driveとの同期が完了しました');
+  } catch (err) {
+    console.error(err);
+    updateSyncBadge();
+    showToast(`同期エラー: ${err.message}`, 'danger');
+  }
+}
+
+async function updateSyncBadge() {
+  const badge = document.getElementById('syncStatusBadge');
+  const pendingCount = await storage.getPendingQueueCount();
+  if (pendingCount > 0) {
+    badge.className = 'sync-badge pending';
+    badge.textContent = `🟡 未同期 (${pendingCount}件)`;
+  } else if (storage.isLoggedIn()) {
+    badge.className = 'sync-badge synced';
+    badge.textContent = '🟢 Drive同期済み';
+  } else {
+    badge.className = 'sync-badge offline';
+    badge.textContent = '● ローカル動作中';
+  }
+}
+
+// ==========================================================================
+// 4. 写真EXIF限定マルチスポットGPS抽出 ＆ 軽量サムネイル生成
+// ==========================================================================
+async function processSelectedMediaFile(file) {
+  const mediaId = `med_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const isVideo = file.type.startsWith('video/');
+  let gps = null;
+  let capturedAt = file.lastModified ? new Date(file.lastModified).toISOString() : new Date().toISOString();
+
+  // 写真の場合のみEXIFからGPS座標・撮影日時を抽出（端末現在地は使用しない）
+  if (!isVideo && window.exifr) {
+    try {
+      const exifData = await window.exifr.parse(file, { gps: true, tiff: true, exif: true });
+      if (exifData) {
+        if (typeof exifData.latitude === 'number' && typeof exifData.longitude === 'number' &&
+            !Number.isNaN(exifData.latitude) && !Number.isNaN(exifData.longitude)) {
+          gps = { lat: exifData.latitude, lng: exifData.longitude };
+        }
+        const dtRaw = exifData.DateTimeOriginal || exifData.CreateDate;
+        if (dtRaw instanceof Date && !Number.isNaN(dtRaw.getTime())) {
+          capturedAt = dtRaw.toISOString();
+        }
+      }
+    } catch (e) {
+      console.warn('EXIF parse skipped:', e);
+    }
+  }
+
+  // サムネイル生成（写真はCanvas縮小JPEG、動画は先頭フレーム抽出を試行）
+  const thumbBlob = isVideo
+    ? await generateVideoThumbnailBlob(file).catch(() => null)
+    : await generateImageThumbnailBlob(file, 480, 0.78).catch(() => null);
+
+  // ローカルIndexedDBへ即座にキャッシュ
+  await storage.cacheMediaLocally(mediaId, file);
+  if (thumbBlob) {
+    await storage.cacheMediaLocally(`${mediaId}_thumb`, thumbBlob);
+  }
+
+  const previewUrl = URL.createObjectURL(thumbBlob || file);
+  const safeName = `${capturedAt.slice(0, 19).replace(/[-:T]/g, '')}_${file.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+
+  return {
+    meta: {
+      mediaId,
+      fileName: safeName,
+      type: isVideo ? 'video' : 'photo',
+      mimeType: file.type,
+      driveFileId: null,
+      driveThumbId: null,
+      gps,
+      capturedAt,
+      previewUrl,
+      isNew: true
+    },
+    uploadBundle: {
+      mediaId,
+      fileName: safeName,
+      originalBlob: file,
+      thumbBlob
+    }
+  };
+}
+
+function generateImageThumbnailBlob(file, maxSide = 480, quality = 0.78) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('toBlob failed'))), 'image/jpeg', quality);
+    };
+    img.onerror = (err) => { URL.revokeObjectURL(url); reject(err); };
+    img.src = url;
+  });
+}
+
+function generateVideoThumbnailBlob(file) {
+  return new Promise((resolve, reject) => {
+    const video = document.createElement('video');
+    const url = URL.createObjectURL(file);
+    video.preload = 'metadata';
+    video.muted = true;
+    video.playsInline = true;
+    video.onloadeddata = () => { video.currentTime = Math.min(0.5, video.duration || 0); };
+    video.onseeked = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(480, video.videoWidth || 320);
+      canvas.height = Math.round(canvas.width * ((video.videoHeight || 240) / (video.videoWidth || 320)));
+      canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('video thumb failed'))), 'image/jpeg', 0.75);
+    };
+    video.onerror = (e) => { URL.revokeObjectURL(url); reject(e); };
+    video.src = url;
+  });
+}
+
+// ==========================================================================
+// 5. エディタ操作（新規・編集・マルチスポット管理・保存・削除）
+// ==========================================================================
+function openEditorForNew(prefill = {}) {
+  state.editingEntryId = null;
+  state.editorMedia = [];
+  state.pendingUploadFiles = [];
+  state.editorSpots = [];
+
+  document.getElementById('editorModalTitle').textContent = '新しい日記';
+  document.getElementById('btnDeleteEntry').classList.add('hidden');
+
+  const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  document.getElementById('entryDateTime').value = prefill.dateTime || nowLocal;
+  document.getElementById('entryTitle').value = prefill.title || '';
+  document.getElementById('entryBody').value = prefill.body || '';
+  document.getElementById('entryTagsInput').value = (prefill.tags || []).join(' ');
+
+  selectPickerValue('moodPicker', 'mood', prefill.mood || '🙂');
+  selectPickerValue('weatherPicker', 'weather', prefill.weather || '☀️');
+
+  renderEditorMediaPreview();
+  renderEditorSpots();
+  openModal('editorModal');
+}
+
+async function openEditorForEdit(entry) {
+  state.editingEntryId = entry.id;
+  state.pendingUploadFiles = [];
+  state.editorSpots = JSON.parse(JSON.stringify(entry.spots || []));
+
+  document.getElementById('editorModalTitle').textContent = '日記を編集';
+  document.getElementById('btnDeleteEntry').classList.remove('hidden');
+  document.getElementById('entryDateTime').value = entry.dateTime.slice(0, 16);
+  document.getElementById('entryTitle').value = entry.title || '';
+  document.getElementById('entryBody').value = entry.body || '';
+  document.getElementById('entryTagsInput').value = (entry.tags || []).join(' ');
+
+  selectPickerValue('moodPicker', 'mood', entry.mood || '🙂');
+  selectPickerValue('weatherPicker', 'weather', entry.weather || '☀️');
+
+  state.editorMedia = [];
+  for (const m of entry.media || []) {
+    const url = await storage.getMediaObjectUrl(`${m.mediaId}_thumb`, m.driveThumbId)
+      || await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
+    state.editorMedia.push({ ...m, previewUrl: url, isNew: false });
+  }
+
+  renderEditorMediaPreview();
+  renderEditorSpots();
+  openModal('editorModal');
+}
+
+function selectPickerValue(containerId, attrName, val) {
+  document.querySelectorAll(`#${containerId} button`).forEach((btn) => {
+    btn.classList.toggle('selected', btn.dataset[attrName] === val);
+  });
+}
+
+async function handleEditorMediaSelected(e) {
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  showToast(`${files.length}件のメディアを解析中...`);
+
+  for (const file of files) {
+    const { meta, uploadBundle } = await processSelectedMediaFile(file);
+    state.editorMedia.push(meta);
+    state.pendingUploadFiles.push(uploadBundle);
+
+    // 写真EXIFにGPSが含まれていればマルチスポットへ自動追加
+    if (meta.gps) {
+      state.editorSpots.push({
+        id: `spot_${meta.mediaId}`,
+        lat: meta.gps.lat,
+        lng: meta.gps.lng,
+        label: `写真地点 (${meta.capturedAt.slice(11, 16)})`,
+        mediaId: meta.mediaId
+      });
+    }
+  }
+
+  e.target.value = '';
+  renderEditorMediaPreview();
+  renderEditorSpots();
+}
+
+function renderEditorMediaPreview() {
+  const grid = document.getElementById('editorMediaPreview');
+  grid.innerHTML = '';
+  state.editorMedia.forEach((m, idx) => {
+    const div = document.createElement('div');
+    div.className = 'preview-item';
+    div.innerHTML = `
+      ${m.type === 'video'
+        ? `<video src="${m.previewUrl || ''}" muted></video><span class="video-badge">🎬 動画</span>`
+        : `<img src="${m.previewUrl || ''}" alt="" />`}
+      ${m.gps ? `<span class="preview-gps-tag">📍GPS</span>` : ''}
+      <button type="button" class="preview-remove-btn" data-idx="${idx}">✕</button>
+    `;
+    div.querySelector('.preview-remove-btn').addEventListener('click', () => {
+      const removed = state.editorMedia.splice(idx, 1)[0];
+      state.pendingUploadFiles = state.pendingUploadFiles.filter((p) => p.mediaId !== removed.mediaId);
+      state.editorSpots = state.editorSpots.filter((s) => s.mediaId !== removed.mediaId);
+      renderEditorMediaPreview();
+      renderEditorSpots();
+    });
+    grid.appendChild(div);
+  });
+}
+
+function renderEditorSpots() {
+  const list = document.getElementById('extractedSpotsList');
+  if (!state.editorSpots.length) {
+    list.innerHTML = `<span class="muted-text">位置情報なし（GPS付き写真を添付するか、地図クリックで追加できます）</span>`;
+    return;
+  }
+  list.innerHTML = '';
+  state.editorSpots.forEach((spot, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'spot-chip';
+    chip.innerHTML = `📍 ${escapeHtml(spot.label)} (${spot.lat.toFixed(4)}, ${spot.lng.toFixed(4)}) <button type="button" class="btn-text">✕</button>`;
+    chip.querySelector('button').addEventListener('click', () => {
+      state.editorSpots.splice(idx, 1);
+      renderEditorSpots();
+      syncEditorMapMarkers();
+    });
+    list.appendChild(chip);
+  });
+  syncEditorMapMarkers();
+}
+
+async function handleAiFormatInEditor() {
+  const rawBody = document.getElementById('entryBody').value;
+  const btn = document.getElementById('btnAiFormatDiary');
+  const origLabel = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '✨ Geminiで整形中...';
+
+  try {
+    const existingTags = getAllUniqueTags();
+    const result = await aiService.formatVoiceMemoToDiary(rawBody, existingTags, state.config);
+    if (result.title && !document.getElementById('entryTitle').value.trim()) {
+      document.getElementById('entryTitle').value = result.title;
+    }
+    document.getElementById('entryBody').value = result.formattedBody;
+    if (result.tags.length > 0) {
+      const currentTags = parseTagsInput(document.getElementById('entryTagsInput').value);
+      const mergedTags = Array.from(new Set([...currentTags, ...result.tags]));
+      document.getElementById('entryTagsInput').value = mergedTags.join(' ');
+    }
+    if (result.mood) {
+      selectPickerValue('moodPicker', 'mood', result.mood);
+    }
+    showToast('AIによる日記整形とタグ提案を反映しました');
+  } catch (err) {
+    showToast(err.message, 'danger');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origLabel;
+  }
+}
+
+async function handleSaveEntry() {
+  const dateTime = document.getElementById('entryDateTime').value;
+  if (!dateTime) {
+    showToast('日時を指定してください', 'danger');
+    return;
+  }
+  const title = document.getElementById('entryTitle').value.trim();
+  const body = document.getElementById('entryBody').value;
+  const tags = parseTagsInput(document.getElementById('entryTagsInput').value);
+  const mood = document.querySelector('#moodPicker button.selected')?.dataset.mood || '🙂';
+  const weather = document.querySelector('#weatherPicker button.selected')?.dataset.weather || '☀️';
+
+  const existing = state.editingEntryId
+    ? state.entries.find((e) => e.id === state.editingEntryId)
+    : null;
+
+  const cleanMedia = state.editorMedia.map(({ previewUrl, isNew, ...rest }) => rest);
+
+  const entryObj = {
+    id: state.editingEntryId || `entry_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    dateTime,
+    title,
+    body,
+    tags,
+    mood,
+    weather,
+    media: cleanMedia,
+    spots: state.editorSpots,
+    createdAt: existing?.createdAt || Date.now(),
+    updatedAt: Date.now()
+  };
+
+  closeModal('editorModal');
+  showToast('保存中...');
+
+  try {
+    const res = await storage.saveEntry(entryObj, state.pendingUploadFiles, state.config);
+    state.entries = await storage.getAllLocalEntries(state.config);
+    refreshAllViews();
+    updateSyncBadge();
+    showToast(res.synced ? '保存してGoogle Driveへ同期しました' : 'オフライン下書きに保存しました（通信復帰時に自動同期）');
+  } catch (err) {
+    console.error(err);
+    showToast(`保存エラー: ${err.message}`, 'danger');
+  }
+}
+
+async function handleDeleteEntry() {
+  if (!state.editingEntryId || !confirm('この日記を削除しますか？')) return;
+  const target = state.entries.find((e) => e.id === state.editingEntryId);
+  if (!target) return;
+
+  target.deleted = true;
+  target.updatedAt = Date.now();
+  closeModal('editorModal');
+  await storage.saveEntry(target, [], state.config);
+  state.entries = await storage.getAllLocalEntries(state.config);
+  refreshAllViews();
+  showToast('日記を削除しました');
+}
+
+// ==========================================================================
+// 6. ビュー描画（タイムライン / ◯年前の今日 / カレンダー / ヒートマップ / タグ）
+// ==========================================================================
+function refreshAllViews() {
+  renderOnThisDay();
+  renderCalendar();
+  renderHeatmap();
+  renderTagCloud();
+  refreshTimeline();
+  renderAllMaps();
+}
+
+function renderOnThisDay() {
+  const section = document.getElementById('onThisDaySection');
+  const listEl = document.getElementById('onThisDayList');
+  const memories = findOnThisDayEntries(new Date(), 3);
+
+  if (!memories.length) {
+    section.classList.add('hidden');
+    return;
+  }
+  section.classList.remove('hidden');
+  listEl.innerHTML = '';
+
+  memories.forEach(async (m) => {
+    const card = document.createElement('div');
+    card.className = 'memory-card';
+    card.innerHTML = `
+      <div class="memory-card-info">
+        <span class="memory-years-badge">${escapeHtml(m.yearsAgoLabel)} (${m.dateTime.slice(0, 10)})</span>
+        <div class="memory-card-title">${escapeHtml(m.title || '無題の日記')}</div>
+        <div class="memory-card-excerpt">${escapeHtml(m.body || '')}</div>
+      </div>
+    `;
+    const firstPhoto = (m.media || []).find((x) => x.type === 'photo');
+    if (firstPhoto) {
+      const thumbUrl = await storage.getMediaObjectUrl(`${firstPhoto.mediaId}_thumb`, firstPhoto.driveThumbId);
+      if (thumbUrl) {
+        const img = document.createElement('img');
+        img.className = 'memory-card-thumb';
+        img.src = thumbUrl;
+        card.appendChild(img);
+      }
+    }
+    card.addEventListener('click', () => openEntryDetail(m));
+    listEl.appendChild(card);
+  });
+}
+
+function findOnThisDayEntries(baseDate = new Date(), dayWindow = 3) {
+  const currentYear = baseDate.getFullYear();
+  const results = [];
+
+  for (const e of state.entries) {
+    const d = new Date(e.dateTime);
+    const diffYears = currentYear - d.getFullYear();
+    if (diffYears <= 0) continue;
+
+    // 同じ年の日付に置き換えて前後何日差か判定
+    const anniversary = new Date(currentYear, d.getMonth(), d.getDate());
+    const todayZero = new Date(currentYear, baseDate.getMonth(), baseDate.getDate());
+    const diffDays = Math.round((anniversary - todayZero) / (1000 * 60 * 60 * 24));
+
+    if (Math.abs(diffDays) <= dayWindow) {
+      const dayOffsetLabel = diffDays === 0 ? 'ちょうど' : (diffDays > 0 ? `${diffDays}日後` : `${Math.abs(diffDays)}日前`);
+      results.push({
+        ...e,
+        yearsAgoLabel: `${diffYears}年前（${dayOffsetLabel}）`,
+        absDayDiff: Math.abs(diffDays)
+      });
+    }
+  }
+  return results.sort((a, b) => a.absDayDiff - b.absDayDiff || new Date(b.dateTime) - new Date(a.dateTime));
+}
+
+function refreshTimeline() {
+  const kw = document.getElementById('inputSearchKeyword').value.trim().toLowerCase();
+  const mood = document.getElementById('selectMoodFilter').value;
+  const mediaType = document.getElementById('selectMediaFilter').value;
+
+  const filtered = state.entries.filter((e) => {
+    if (state.selectedDateFilter && !e.dateTime.startsWith(state.selectedDateFilter)) return false;
+    if (state.selectedTagFilter && !(e.tags || []).includes(state.selectedTagFilter)) return false;
+    if (mood && e.mood !== mood) return false;
+    if (mediaType === 'photo' && !(e.media || []).some((m) => m.type === 'photo')) return false;
+    if (mediaType === 'video' && !(e.media || []).some((m) => m.type === 'video')) return false;
+    if (mediaType === 'gps' && !(e.spots && e.spots.length > 0)) return false;
+    if (kw) {
+      const hay = `${e.title || ''} ${e.body || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+
+  state.filteredEntries = filtered;
+
+  // アクティブフィルタバー表示制御
+  const filterBar = document.getElementById('activeFilterBar');
+  const activeLabels = [];
+  if (state.selectedDateFilter) activeLabels.push(`日付: ${state.selectedDateFilter}`);
+  if (state.selectedTagFilter) activeLabels.push(`タグ: #${state.selectedTagFilter}`);
+  if (state.galleryMode) activeLabels.push('🖼️ メディアギャラリー表示');
+  if (activeLabels.length > 0) {
+    filterBar.classList.remove('hidden');
+    document.getElementById('activeFilterText').textContent = activeLabels.join(' / ');
+  } else {
+    filterBar.classList.add('hidden');
+  }
+
+  const listEl = document.getElementById('timelineList');
+  listEl.innerHTML = '';
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="card empty-state"><p>該当する日記がありません。</p></div>`;
+    return;
+  }
+
+  // メディアギャラリーモード
+  if (state.galleryMode) {
+    const grid = document.createElement('div');
+    grid.className = 'gallery-grid';
+    filtered.forEach((entry) => {
+      (entry.media || []).forEach(async (m) => {
+        const item = document.createElement('div');
+        item.className = 'media-thumb-wrap';
+        item.title = `${entry.dateTime.slice(0, 10)} ${entry.title || ''}`;
+        const url = await storage.getMediaObjectUrl(`${m.mediaId}_thumb`, m.driveThumbId)
+          || await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
+        item.innerHTML = `
+          <img src="${url || ''}" loading="lazy" alt="" />
+          ${m.type === 'video' ? '<span class="video-badge">🎬 動画</span>' : ''}
+        `;
+        item.addEventListener('click', () => openEntryDetail(entry));
+        grid.appendChild(item);
+      });
+    });
+    listEl.appendChild(grid);
+    return;
+  }
+
+  // 通常タイムラインカード描画
+  filtered.forEach((entry) => {
+    const card = document.createElement('article');
+    card.className = 'entry-card';
+
+    const formattedBodyHtml = renderBodyWithWikiLinks(entry.body || '');
+    const tagsHtml = (entry.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join('');
+    const spotsHtml = (entry.spots || []).length > 0
+      ? `<span class="spot-pill">📍 ${escapeHtml(entry.spots[0].label || '地図ピン')} (${entry.spots.length}地点)</span>`
+      : '';
+
+    card.innerHTML = `
+      <div class="entry-card-header">
+        <div class="entry-date-group">
+          <span>${entry.dateTime.replace('T', ' ')}</span>
+          <span>${entry.weather || ''}</span>
+          <span>${entry.mood || ''}</span>
+        </div>
+      </div>
+      <h3 class="entry-title">${escapeHtml(entry.title || '無題の日記')}</h3>
+      <div class="entry-body-preview">${formattedBodyHtml}</div>
+      <div class="entry-media-strip" id="strip_${entry.id}"></div>
+      <div class="entry-footer-meta">${tagsHtml}${spotsHtml}</div>
+    `;
+
+    // Wikiリンク [[YYYY-MM-DD]] クリック処理
+    card.querySelectorAll('.wiki-link').forEach((link) => {
+      link.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        state.selectedDateFilter = link.dataset.date;
+        refreshTimeline();
+      });
+    });
+
+    card.addEventListener('click', () => openEntryDetail(entry));
+    listEl.appendChild(card);
+
+    // サムネイル遅延読込
+    if (entry.media && entry.media.length > 0) {
+      const strip = card.querySelector(`#strip_${entry.id}`);
+      entry.media.slice(0, 4).forEach(async (m) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'media-thumb-wrap';
+        const url = await storage.getMediaObjectUrl(`${m.mediaId}_thumb`, m.driveThumbId)
+          || await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
+        wrap.innerHTML = `
+          <img src="${url || ''}" loading="lazy" alt="" />
+          ${m.type === 'video' ? '<span class="video-badge">🎬 動画</span>' : ''}
+        `;
+        strip.appendChild(wrap);
+      });
+    }
+  });
+}
+
+async function openEntryDetail(entry) {
+  state.activeDetailEntry = entry;
+  document.getElementById('detailDateBadge').textContent = `${entry.dateTime.replace('T', ' ')}  ${entry.weather || ''} ${entry.mood || ''}`;
+  const bodyEl = document.getElementById('detailModalBody');
+
+  const tagsHtml = (entry.tags || []).map((t) => `<span class="tag-pill">#${escapeHtml(t)}</span>`).join(' ');
+  bodyEl.innerHTML = `
+    <h2>${escapeHtml(entry.title || '無題の日記')}</h2>
+    <div class="entry-footer-meta">${tagsHtml}</div>
+    <div style="white-space: pre-wrap; line-height: 1.8;">${renderBodyWithWikiLinks(entry.body || '')}</div>
+    <div id="detailMediaContainer" style="display:flex; flex-direction:column; gap:12px; margin-top:10px;"></div>
+  `;
+
+  const mediaContainer = bodyEl.querySelector('#detailMediaContainer');
+  for (const m of entry.media || []) {
+    const fullUrl = await storage.getMediaObjectUrl(m.mediaId, m.driveFileId);
+    if (!fullUrl) continue;
+    if (m.type === 'video') {
+      const v = document.createElement('video');
+      v.src = fullUrl;
+      v.controls = true;
+      v.playsInline = true;
+      v.style.width = '100%';
+      v.style.borderRadius = '8px';
+      mediaContainer.appendChild(v);
+    } else {
+      const img = document.createElement('img');
+      img.src = fullUrl;
+      img.style.width = '100%';
+      img.style.borderRadius = '8px';
+      mediaContainer.appendChild(img);
+    }
+  }
+
+  openModal('detailModal');
+}
+
+function renderCalendar() {
+  document.getElementById('calMonthLabel').textContent = `${state.calYear}年${state.calMonth + 1}月`;
+  const grid = document.getElementById('calendarGrid');
+  grid.innerHTML = '';
+
+  const firstDay = new Date(state.calYear, state.calMonth, 1).getDay();
+  const daysInMonth = new Date(state.calYear, state.calMonth + 1, 0).getDate();
+  const todayStr = new Date().toISOString().slice(0, 10);
+
+  for (let i = 0; i < firstDay; i++) {
+    const empty = document.createElement('div');
+    empty.className = 'cal-cell empty';
+    grid.appendChild(empty);
+  }
+
+  for (let d = 1; d <= daysInMonth; d++) {
+    const dateStr = `${state.calYear}-${String(state.calMonth + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const dayEntries = state.entries.filter((e) => e.dateTime.startsWith(dateStr));
+
+    const cell = document.createElement('div');
+    cell.className = 'cal-cell';
+    if (dateStr === todayStr) cell.classList.add('today');
+    if (state.selectedDateFilter === dateStr) cell.classList.add('selected');
+    cell.innerHTML = `<span class="day-num">${d}</span>`;
+
+    if (dayEntries.length > 0) {
+      const photoEntry = dayEntries.find((e) => (e.media || []).some((m) => m.type === 'photo'));
+      if (photoEntry) {
+        const photoMeta = photoEntry.media.find((m) => m.type === 'photo');
+        storage.getMediaObjectUrl(`${photoMeta.mediaId}_thumb`, photoMeta.driveThumbId).then((url) => {
+          if (url) {
+            const img = document.createElement('img');
+            img.className = 'cal-thumb';
+            img.src = url;
+            cell.appendChild(img);
+          }
+        });
+      } else {
+        const dot = document.createElement('span');
+        dot.className = 'cal-dot';
+        cell.appendChild(dot);
+      }
+    }
+
+    cell.addEventListener('click', () => {
+      state.selectedDateFilter = (state.selectedDateFilter === dateStr) ? null : dateStr;
+      renderCalendar();
+      refreshTimeline();
+      if (window.innerWidth <= 1024 && dayEntries.length > 0) {
+        switchMobileTab('timeline');
+      }
+    });
+    grid.appendChild(cell);
+  }
+}
+
+function renderHeatmap() {
+  document.getElementById('totalEntryCount').textContent = `全 ${state.entries.length} 件`;
+  const grid = document.getElementById('heatmapGrid');
+  grid.innerHTML = '';
+
+  const countsByDate = new Map();
+  state.entries.forEach((e) => {
+    const d = e.dateTime.slice(0, 10);
+    countsByDate.set(d, (countsByDate.get(d) || 0) + 1);
+  });
+
+  // 直近182日（26週）ヒートマップ
+  const now = new Date();
+  for (let i = 181; i >= 0; i--) {
+    const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    const key = dt.toISOString().slice(0, 10);
+    const cnt = countsByDate.get(key) || 0;
+    const cell = document.createElement('div');
+    cell.className = 'heat-cell';
+    if (cnt === 1) cell.classList.add('lv1');
+    else if (cnt === 2) cell.classList.add('lv2');
+    else if (cnt === 3) cell.classList.add('lv3');
+    else if (cnt >= 4) cell.classList.add('lv4');
+    cell.title = `${key}: ${cnt}件`;
+    grid.appendChild(cell);
+  }
+}
+
+function renderTagCloud() {
+  const tagCounts = new Map();
+  state.entries.forEach((e) => {
+    (e.tags || []).forEach((t) => tagCounts.set(t, (tagCounts.get(t) || 0) + 1));
+  });
+
+  const cloud = document.getElementById('tagCloud');
+  cloud.innerHTML = '';
+  Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .forEach(([tag, count]) => {
+      const btn = document.createElement('button');
+      btn.className = 'tag-cloud-btn';
+      if (state.selectedTagFilter === tag) btn.classList.add('active');
+      btn.textContent = `#${tag} (${count})`;
+      btn.addEventListener('click', () => {
+        state.selectedTagFilter = (state.selectedTagFilter === tag) ? null : tag;
+        renderTagCloud();
+        refreshTimeline();
+        if (window.innerWidth <= 1024) switchMobileTab('timeline');
+      });
+      cloud.appendChild(btn);
+    });
+}
+
+// ==========================================================================
+// 7. Leaflet 地図（マルチスポットピン ＆ 日別移動ルート描画）
+// ==========================================================================
+function initMaps() {
+  if (!window.L) return;
+  const defaultCenter = [34.7024, 135.4959]; // 大阪周辺デフォルト
+
+  state.miniMap = L.map('miniMapContainer', { zoomControl: false }).setView(defaultCenter, 11);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(state.miniMap);
+  state.miniMapLayer = L.layerGroup().addTo(state.miniMap);
+
+  state.fullMap = L.map('fullMapContainer').setView(defaultCenter, 11);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap' }).addTo(state.fullMap);
+  state.fullMapLayer = L.layerGroup().addTo(state.fullMap);
+
+  state.editorMap = L.map('editorMapContainer').setView(defaultCenter, 12);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OSM' }).addTo(state.editorMap);
+  state.editorMapLayer = L.layerGroup().addTo(state.editorMap);
+
+  // エディタ地図クリックで手動ピン追加
+  state.editorMap.on('click', (e) => {
+    state.editorSpots.push({
+      id: `spot_manual_${Date.now()}`,
+      lat: e.latlng.lat,
+      lng: e.latlng.lng,
+      label: `指定地点 (${e.latlng.lat.toFixed(3)}, ${e.latlng.lng.toFixed(3)})`,
+      mediaId: null
+    });
+    renderEditorSpots();
+  });
+}
+
+function renderAllMaps() {
+  if (!state.miniMap || !state.fullMap) return;
+  state.miniMapLayer.clearLayers();
+  state.fullMapLayer.clearLayers();
+
+  const drawRoutes = document.getElementById('chkDrawRouteLines')?.checked;
+  const bounds = [];
+
+  state.entries.forEach((entry) => {
+    const spots = entry.spots || [];
+    if (!spots.length) return;
+
+    const routeCoords = [];
+    spots.forEach((spot) => {
+      const latlng = [spot.lat, spot.lng];
+      bounds.push(latlng);
+      routeCoords.push(latlng);
+
+      L.circleMarker(latlng, { radius: 5, color: '#38bdf8', fillOpacity: 0.9 }).addTo(state.miniMapLayer);
+
+      const marker = L.marker(latlng).addTo(state.fullMapLayer);
+      marker.bindPopup(`
+        <div class="map-popup-card">
+          <strong>${escapeHtml(entry.title || '無題')}</strong><br/>
+          <small>${entry.dateTime.slice(0, 10)} / ${escapeHtml(spot.label || '')}</small>
+          <p style="font-size:12px; margin-top:4px;">${escapeHtml((entry.body || '').slice(0, 60))}...</p>
+        </div>
+      `);
+    });
+
+    // 1日の複数スポットを足跡ルート線で結ぶ
+    if (drawRoutes && routeCoords.length >= 2) {
+      L.polyline(routeCoords, { color: '#e29568', weight: 3, dashArray: '6, 6' }).addTo(state.fullMapLayer);
+    }
+  });
+
+  if (bounds.length > 0) {
+    state.miniMap.fitBounds(bounds, { maxZoom: 13, padding: [20, 20] });
+    state.fullMap.fitBounds(bounds, { maxZoom: 13, padding: [40, 40] });
+  }
+}
+
+function syncEditorMapMarkers() {
+  if (!state.editorMapLayer) return;
+  state.editorMapLayer.clearLayers();
+  state.editorSpots.forEach((s) => {
+    L.marker([s.lat, s.lng]).addTo(state.editorMapLayer).bindPopup(escapeHtml(s.label));
+  });
+}
+
+async function searchPlaceAndPan(query, mapInstance, addPinToEditor = false) {
+  if (!query || !query.trim() || !mapInstance) return;
+  try {
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query.trim())}&limit=1`);
+    const results = await res.json();
+    if (!results.length) {
+      showToast('場所が見つかりませんでした', 'danger');
+      return;
+    }
+    const lat = parseFloat(results[0].lat);
+    const lng = parseFloat(results[0].lon);
+    mapInstance.setView([lat, lng], 15);
+    if (addPinToEditor) {
+      state.editorSpots.push({
+        id: `spot_search_${Date.now()}`,
+        lat,
+        lng,
+        label: query.trim(),
+        mediaId: null
+      });
+      renderEditorSpots();
+    }
+  } catch {
+    showToast('地図検索に失敗しました', 'danger');
+  }
+}
+
+// ==========================================================================
+// 8. AI分析レポート ＆ 「◯年前の今日」レター生成
+// ==========================================================================
+async function runWeeklyTrendAnalysis() {
+  const box = document.getElementById('aiResultBox');
+  box.innerHTML = '✨ Geminiが直近30日の日記・気分・タグを分析しています...';
+  try {
+    const md = await aiService.analyzeRecentTrends(state.entries, state.config);
+    box.innerHTML = window.marked ? window.marked.parse(md) : `<pre>${escapeHtml(md)}</pre>`;
+  } catch (err) {
+    box.innerHTML = `<span style="color:var(--danger)">${escapeHtml(err.message)}</span>`;
+  }
+}
+
+async function runOnThisDayLetter() {
+  const box = document.getElementById('aiResultBox');
+  box.innerHTML = '✨ 「◯年前の今日」の思い出を読み込んで振り返りレターを作成中...';
+  try {
+    const memories = findOnThisDayEntries(new Date(), 3);
+    const md = await aiService.generateOnThisDayLetter(memories, state.entries, state.config);
+    box.innerHTML = window.marked ? window.marked.parse(md) : `<pre>${escapeHtml(md)}</pre>`;
+  } catch (err) {
+    box.innerHTML = `<span style="color:var(--danger)">${escapeHtml(err.message)}</span>`;
+  }
+}
+
+// ==========================================================================
+// 9. みてね一括メディア取り込み / Diariumインポート / エクスポート
+// ==========================================================================
+async function handleBulkMediaImport(e) {
+  const files = Array.from(e.target.files || []);
+  if (!files.length) return;
+  showToast(`${files.length}件のメディアを撮影日ごとに自動仕分け中...`);
+
+  const groupedByDate = new Map(); // 'YYYY-MM-DD' -> [{ meta, uploadBundle }]
+  for (const file of files) {
+    const processed = await processSelectedMediaFile(file);
+    const dayKey = processed.meta.capturedAt.slice(0, 10);
+    if (!groupedByDate.has(dayKey)) groupedByDate.set(dayKey, []);
+    groupedByDate.get(dayKey).push(processed);
+  }
+
+  let createdCount = 0;
+  for (const [dayKey, items] of groupedByDate.entries()) {
+    const spots = items
+      .filter((x) => x.meta.gps)
+      .map((x) => ({
+        id: `spot_${x.meta.mediaId}`,
+        lat: x.meta.gps.lat,
+        lng: x.meta.gps.lng,
+        label: `撮影地点 (${dayKey})`,
+        mediaId: x.meta.mediaId
+      }));
+
+    const entry = {
+      id: `import_media_${dayKey}_${Date.now()}_${createdCount}`,
+      dateTime: `${dayKey}T12:00`,
+      title: `${dayKey} のアルバム記録`,
+      body: `写真・動画 ${items.length}件を一括取り込みしました。`,
+      tags: ['アルバム取込'],
+      mood: '🙂',
+      weather: '☀️',
+      media: items.map(({ meta: { previewUrl, isNew, ...rest } }) => rest),
+      spots,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+
+    await storage.saveEntry(entry, items.map((x) => x.uploadBundle), state.config);
+    createdCount++;
+  }
+
+  e.target.value = '';
+  state.entries = await storage.getAllLocalEntries(state.config);
+  refreshAllViews();
+  showToast(`${createdCount}日分の日記として一括取り込みが完了しました！`);
+}
+
+async function handleDiariumImport(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const text = await file.text();
+  let importedCount = 0;
+
+  try {
+    if (file.name.endsWith('.json')) {
+      const data = JSON.parse(text);
+      const list = Array.isArray(data) ? data : (data.entries || []);
+      for (const item of list) {
+        const dt = (item.date || item.dateTime || new Date().toISOString()).slice(0, 16);
+        const entry = {
+          id: `diarium_${Date.now()}_${importedCount}`,
+          dateTime: dt.includes('T') ? dt : `${dt}T20:00`,
+          title: item.heading || item.title || '',
+          body: item.text || item.body || '',
+          tags: Array.isArray(item.tags) ? item.tags : ['Diarium移行'],
+          mood: '🙂',
+          weather: '☀️',
+          media: [],
+          spots: (item.latitude && item.longitude)
+            ? [{ id: `sp_${importedCount}`, lat: Number(item.latitude), lng: Number(item.longitude), label: '移行地点' }]
+            : [],
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+        await storage.saveEntry(entry, [], state.config);
+        importedCount++;
+      }
+    } else if (file.name.endsWith('.csv')) {
+      const lines = text.split(/\r?\n/).filter(Boolean);
+      for (let i = 1; i < lines.length; i++) {
+        const cols = lines[i].split(',');
+        if (cols.length < 2) continue;
+        const datePart = cols[0].replace(/"/g, '').trim();
+        const heading = (cols[1] || '').replace(/"/g, '').trim();
+        const body = (cols.slice(2).join(',') || '').replace(/^"|"$/g, '');
+        const entry = {
+          id: `diarium_csv_${Date.now()}_${importedCount}`,
+          dateTime: datePart.includes('T') ? datePart.slice(0, 16) : `${datePart.slice(0, 10)}T20:00`,
+          title: heading,
+          body,
+          tags: ['Diarium移行'],
+          mood: '🙂',
+          weather: '☀️',
+          media: [],
+          spots: [],
+          createdAt: Date.now(),
+          updatedAt: Date.now()
+        };
+        await storage.saveEntry(entry, [], state.config);
+        importedCount++;
+      }
+    }
+    state.entries = await storage.getAllLocalEntries(state.config);
+    refreshAllViews();
+    showToast(`Diariumデータ ${importedCount}件をインポートしました`);
+  } catch (err) {
+    showToast(`インポートエラー: ${err.message}`, 'danger');
+  }
+  e.target.value = '';
+}
+
+function exportAllAsJson() {
+  const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), entries: state.entries }, null, 2)], { type: 'application/json' });
+  downloadBlob(blob, `MyDiarySync_Backup_${new Date().toISOString().slice(0, 10)}.json`);
+}
+
+function exportAllAsMarkdown() {
+  const md = state.entries.map((e) =>
+    `# ${e.dateTime.replace('T', ' ')} ${e.title || '無題'}\nタグ: ${(e.tags || []).map((t) => `#${t}`).join(' ')}\n\n${e.body || ''}\n\n---\n`
+  ).join('\n');
+  const blob = new Blob([md], { type: 'text/markdown' });
+  downloadBlob(blob, `MyDiarySync_Export_${new Date().toISOString().slice(0, 10)}.md`);
+}
+
+function downloadBlob(blob, filename) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+// ==========================================================================
+// 10. Android Web Share Target 受信 ＆ ネイティブ共有送信 / 生体認証
+// ==========================================================================
+async function checkIncomingShareTarget() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('shared') !== '1') return;
+
+  window.history.replaceState({}, '', './index.html');
+  const payload = await new Promise((resolve) => {
+    const req = indexedDB.open('MyDiarySync_ShareInbox', 1);
+    req.onsuccess = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('inbox')) return resolve(null);
+      const tx = db.transaction('inbox', 'readwrite');
+      const getReq = tx.objectStore('inbox').get('latest');
+      getReq.onsuccess = () => {
+        tx.objectStore('inbox').delete('latest');
+        resolve(getReq.result);
+      };
+    };
+    req.onerror = () => resolve(null);
+  });
+
+  if (!payload) return;
+  openEditorForNew({ title: payload.title, body: payload.text });
+  if (payload.files && payload.files.length > 0) {
+    for (const file of payload.files) {
+      const { meta, uploadBundle } = await processSelectedMediaFile(file);
+      state.editorMedia.push(meta);
+      state.pendingUploadFiles.push(uploadBundle);
+      if (meta.gps) {
+        state.editorSpots.push({
+          id: `spot_${meta.mediaId}`,
+          lat: meta.gps.lat,
+          lng: meta.gps.lng,
+          label: '共有写真地点',
+          mediaId: meta.mediaId
+        });
+      }
+    }
+    renderEditorMediaPreview();
+    renderEditorSpots();
+  }
+  showToast('他のアプリから共有されたデータを受け取りました');
+}
+
+async function shareCurrentEntryNative() {
+  const entry = state.activeDetailEntry;
+  if (!entry || !navigator.share) {
+    showToast('このブラウザは共有機能に対応していません', 'danger');
+    return;
+  }
+  try {
+    await navigator.share({
+      title: entry.title || '日記の記録',
+      text: `${entry.dateTime.slice(0, 10)}\n${entry.title || ''}\n\n${entry.body || ''}`
+    });
+  } catch {/* キャンセル時は無視 */}
+}
+
+async function registerWebAuthnCredential() {
+  if (!window.PublicKeyCredential) {
+    showToast('この端末・ブラウザは生体認証に対応していません', 'danger');
+    return;
+  }
+  try {
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        challenge,
+        rp: { name: 'MyDiarySync ver01' },
+        user: {
+          id: new TextEncoder().encode(storage.getCurrentUserId()),
+          name: storage.userProfile?.email || 'user@mydiarysync',
+          displayName: 'MyDiarySync User'
+        },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+        authenticatorSelection: { userVerification: 'required' },
+        timeout: 60000
+      }
+    });
+    const credIdB64 = btoa(String.fromCharCode(...new Uint8Array(cred.rawId)));
+    saveConfigToLocal({ webAuthnCredId: credIdB64 });
+    showToast('生体認証（指紋/顔）ロックを登録しました');
+  } catch (err) {
+    showToast(`生体認証登録エラー: ${err.message}`, 'danger');
+  }
+}
+
+async function unlockWithWebAuthn() {
+  if (!state.config.webAuthnCredId) {
+    showToast('生体認証が未登録です。PINで解除してください。', 'danger');
+    return;
+  }
+  try {
+    const rawId = Uint8Array.from(atob(state.config.webAuthnCredId), (c) => c.charCodeAt(0));
+    await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        allowCredentials: [{ type: 'public-key', id: rawId }],
+        userVerification: 'required',
+        timeout: 60000
+      }
+    });
+    document.getElementById('lockScreen').classList.add('hidden');
+  } catch {
+    showToast('生体認証に失敗しました', 'danger');
+  }
+}
+
+// ==========================================================================
+// 11. 設定フォーム・ユーティリティ
+// ==========================================================================
+function populateSettingsForm() {
+  document.getElementById('cfgGoogleClientId').value = state.config.googleClientId || '';
+  document.getElementById('cfgDriveFolderName').value = state.config.driveFolderName || 'MyDiarySync_Data';
+  document.getElementById('cfgReadableMarkdown').checked = state.config.readableMarkdown !== false;
+  document.getElementById('cfgGeminiApiKey').value = state.config.geminiApiKey || '';
+  document.getElementById('cfgGeminiModel').value = state.config.geminiModel || 'gemini-2.5-flash';
+  document.getElementById('cfgEncryptBody').checked = Boolean(state.config.encryptBody);
+  document.getElementById('cfgEncryptPassphrase').value = state.config.encryptPassphrase || '';
+  document.getElementById('cfgAppPin').value = state.config.appPin || '';
+}
+
+function handleSaveSettings() {
+  saveConfigToLocal({
+    googleClientId: document.getElementById('cfgGoogleClientId').value.trim(),
+    driveFolderName: document.getElementById('cfgDriveFolderName').value.trim() || 'MyDiarySync_Data',
+    readableMarkdown: document.getElementById('cfgReadableMarkdown').checked,
+    geminiApiKey: document.getElementById('cfgGeminiApiKey').value.trim(),
+    geminiModel: document.getElementById('cfgGeminiModel').value,
+    encryptBody: document.getElementById('cfgEncryptBody').checked,
+    encryptPassphrase: document.getElementById('cfgEncryptPassphrase').value,
+    appPin: document.getElementById('cfgAppPin').value.trim()
+  });
+  closeModal('settingsModal');
+  showToast('設定を保存しました');
+}
+
+function switchMobileTab(target, forceMapFull = false) {
+  const panes = {
+    timeline: document.getElementById('paneTimeline'),
+    calendar: document.getElementById('paneCalendar'),
+    map: document.getElementById('paneMapFull'),
+    search: document.getElementById('paneSearch')
+  };
+
+  if (forceMapFull) {
+    panes.map.classList.toggle('hidden');
+    if (!panes.map.classList.contains('hidden') && state.fullMap) {
+      setTimeout(() => state.fullMap.invalidateSize(), 150);
+    }
+    return;
+  }
+
+  Object.entries(panes).forEach(([key, el]) => {
+    if (!el) return;
+    if (key === 'map') {
+      el.classList.toggle('hidden', target !== 'map');
+    } else {
+      el.classList.toggle('mobile-active', key === target);
+      el.classList.toggle('active-mobile-hide', key !== target);
+    }
+  });
+
+  document.querySelectorAll('.mobile-bottom-nav .nav-item').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.target === target);
+  });
+
+  if (target === 'map' && state.fullMap) {
+    setTimeout(() => state.fullMap.invalidateSize(), 150);
+  }
+}
+
+function openModal(id) {
+  document.getElementById(id).classList.remove('hidden');
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.add('hidden');
+}
+
+function parseTagsInput(str) {
+  return Array.from(
+    new Set(
+      (str || '')
+        .split(/[\s,、#]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+    )
+  );
+}
+
+function getAllUniqueTags() {
+  const set = new Set();
+  state.entries.forEach((e) => (e.tags || []).forEach((t) => set.add(t)));
+  return Array.from(set);
+}
+
+function renderBodyWithWikiLinks(text) {
+  const escaped = escapeHtml(text);
+  return escaped.replace(/\[\[(\d{4}-\d{2}-\d{2})\]\]/g, '<a href="javascript:void(0)" class="wiki-link" data-date="$1">📅 $1</a>');
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toastContainer');
+  const toast = document.createElement('div');
+  toast.className = 'toast';
+  if (type === 'danger') toast.style.borderLeftColor = 'var(--danger)';
+  toast.textContent = message;
+  container.appendChild(toast);
+  setTimeout(() => toast.remove(), 3800);
+}
